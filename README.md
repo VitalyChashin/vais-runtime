@@ -1,281 +1,160 @@
-# Vais.Agents
+# Vais Runtime
 
-[![Build](https://github.com/VitalyChashin/vais-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/VitalyChashin/vais-runtime/actions/workflows/ci.yml)
+[![Build](https://github.com/VitalyChashin/vais-runtime/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4.svg)](https://dotnet.microsoft.com/download)
-[![NuGet status](https://img.shields.io/badge/NuGet-pre--alpha-orange.svg)](#)
+[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4.svg)](global.json)
 
-> **Status: pre-alpha preview.** API unstable.
+**A self-hosted runtime for AI agents and multi-agent graphs.** Deploy agents from YAML, control how they call models and tools, and test changes before rollout.
 
-Open-source runtime for AI agents and multi-agent graphs — durable, declarative, deployed on infrastructure you own. Declare them as YAML manifests, then publish them to a durable, Orleans-backed runtime with the `vais` CLI or a Kubernetes operator. Author agent code in C# (in-process DLL), Python (subprocess), or any container image speaking the plugin HTTP protocol. Microsoft Agent Framework and Semantic Kernel are first-class swappable AI stacks underneath — pick either via DI without rewriting the agent.
+Platform teams operate one .NET service. Developers publish agents with `vais apply` without rebuilding the host. The **server-side agent harness** manages the model and tool loop, session history, and shared gateway rules. Start with a prompt and a model, then add custom logic in C#, Python, or a container.
 
-> **Start here:**
-> - **New to agents?** Follow the guided [Agent developer path](docs/agent-developer/index.md) — begin with [your first declarative agent](docs/agent-developer/your-first-declarative-agent.md) (~10 min, no C#), then layer on gateways, tools, Python, and graphs one tutorial at a time.
-> - **Want the full tour?** [QUICKSTART.md](QUICKSTART.md) takes you from `git clone` to a running multi-agent graph with MCP tools + observable LLM/MCP gateways in ~15 minutes.
-> - **Just want a taste?** The [First run](#first-run--declarative) section below is copy-paste from a clone to an invoked agent.
+[Try it without an API key](#try-the-agent-loop) · [Run the server](#run-the-server) · [Compare two runs](#compare-two-runs) · [Documentation](docs/index.md)
 
-## Why this exists
+> **Pre-alpha.** Build the runtime and CLI from source. APIs can change. The default local server keeps state in memory.
 
-The open-source agent landscape splits into two unsatisfying halves. **Agent frameworks** hand you the agent loop and stop — you wire your own observability, build your own durability story, and figure out how to ship it. **Durable-workflow runtimes** give you checkpoints, retries, and fan-out, but no agent — no conversation, no tool-calling loop, no LLM gateway — so you rebuild the agent on top of a workflow engine.
+## What happens when you change a prompt?
 
-Vais.Agents sits between them. The runtime ships ready to deploy as a service you own, the agent *is* the unit of durability inside it, and the gateways and middleware are declarative manifests — not separately-operated services. Bring the agent code; the runtime owns the rest.
-
-## Why Vais.Agents?
-
-- **Durable agents, not durable workflows.** Other runtimes give you durable workflow primitives and ask you to build the agent loop on top. Vais.Agents ships the agent as the unit — one Orleans grain per `(agent, session)`, with state, history, and opaque-blob round-tripping handled by the host.
-- **Declarative-first, code-aware.** YAML for the 80%: model, prompt, tools, guardrails, gateway middleware. Drop into C#, Python, or any container speaking the plugin HTTP protocol when YAML isn't enough — same `vais apply` operator surface either way.
-- **Gateway is the only LLM and tool path.** Logging, OTel, rate limit, fallback, policy, cost gating — all middleware, all declared in a manifest, all applied uniformly. Adding observability is a YAML edit, not a search-and-replace across agent code.
-- **Decoupled application lifecycle.** Ship agent updates without rebuilding the host application. The runtime is the operational unit; agents are content you publish into it. Same `vais apply -f` surface in Docker, Compose, and Kubernetes — the platform team operates one runtime, the agent teams iterate against it independently.
-- **Native .NET, not bolted on.** Orleans for durability, MEAI for the AI contract, ASP.NET Core for HTTP, KubeOps for the operator — no node-style sidecar proxies, no foreign concurrency model. Stack-neutral underneath, too: `Vais.Agents.Abstractions` references no SK or MAF, and adapters exercise each stack's native machinery (SK's `IChatCompletionService`, MAF's `ChatClientAgent`) — swap via DI, never reduced to a shared `IChatClient` pass-through.
-
-## Deployment topology
-
-![Deployment topology](docs/images/deployment.png)
-
-*Control plane, runtime, and the world it talks to. Self-hosted on infrastructure you own.*
-
-## What you get
-
-| Capability | Packages |
-|---|---|
-| Declarative agents and graphs — `kind: Agent`, `kind: AgentGraph` manifests; kubectl-shape `vais apply` / `invoke` / `delete` | `Vais.Agents.Cli`, `Vais.Agents.Control.Manifests.Yaml`, `Vais.Agents.Control.Http.Server` |
-| Durable runtime container — Orleans silo with grain-backed agent and graph runs; survives silo restart | `Vais.Agents.Runtime.Host` (Docker image + Helm chart + docker-compose recipes) |
-| Multi-language plugins — C# DLL (in-process), Python subprocess, container image (IP-1 HTTP protocol) | `Vais.Agents.Runtime.Plugins`, `Vais.Agents.Runtime.Plugins.Python`, `Vais.Agents.Runtime.Plugins.Container` |
-| LLM and MCP gateways — middleware chains for logging, OTel, rate limit, fallback, truncation, policy gating | `Vais.Agents.Core` (built-ins) + `Vais.Agents.Gateways.*` reference plugins |
-| Typed `Section[]` at the harness boundary — per-section telemetry, plugin-side `/sections/build` + server-side flatten | `Vais.Agents.Core`, `Vais.Agents.Runtime.Plugins.Container` |
-| Kubernetes operator — `vais.io/v1alpha1` CRDs reconciled into running agents and graphs; OPA-gated | `Vais.Agents.Control.KubernetesOperator`, `Vais.Agents.Control.Policy.Opa` |
-| Stack-neutral library — embed in any .NET app; swap MAF or SK via DI | `Vais.Agents.Abstractions`, `Vais.Agents.Core`, `Vais.Agents.Ai.SemanticKernel`, `Vais.Agents.Ai.MicrosoftAgentFramework` |
-| Persistence — Redis (grain state), Postgres (durable), vector data for RAG | `Vais.Agents.Persistence.Redis`, `…Postgres`, `…VectorData` |
-| Observability — OTel GenAI semantic conventions + Langfuse enrichment | `Vais.Agents.Observability.OpenTelemetry`, `Vais.Agents.Observability.Langfuse` |
-| Evaluation harness — `kind: EvalSuite` manifest; batch scoring with `ToolCallSequence` / `JudgeScore` / `ResponseRegex` / `NoTurnFailed` assertions; `vais eval run / results / diff` CLI | `Vais.Agents.Eval` |
-| Interop — MCP tool-source adapter, A2A remote-agent-as-tool adapter | `Vais.Agents.Protocols.Mcp`, `Vais.Agents.Protocols.A2A` |
-
-## First run — declarative
-
-Start the runtime, declare an agent, invoke it. No C# required. Make sure `OPENAI_API_KEY` is set in your shell environment first.
-
-> Pre-alpha note: `Vais.Agents.Cli` is not yet on nuget.org (trademark / package-id clearance pending). For now, build the CLI package locally from a clone and install it from `artifacts/packages/`.
-
-```bash
-# Build the runtime image + the CLI package (one-time, from a clone of this repo)
-docker build -f src/Vais.Agents.Runtime.Host/Dockerfile -t vais-agents-runtime:local .
-dotnet pack Vais.Agents.sln --configuration Release --output artifacts/packages
-dotnet tool install -g Vais.Agents.Cli --version 0.0.1-alpha --add-source ./artifacts/packages
-
-# Start the runtime and wait until it's healthy
-# (the docker.sock mount lets the runtime supervise plugin containers later)
-docker run -d --name vais -p 8080:8080 \
-    -e OPENAI_API_KEY \
-    -v /var/run/docker.sock:/var/run/docker.sock \
-    vais-agents-runtime:local
-until curl -sf http://localhost:8080/healthz >/dev/null; do sleep 1; done
-
-# Point the CLI at the runtime and activate the context
-vais config set-context local --server http://localhost:8080
-vais config use-context local
-```
-
-<details><summary>PowerShell</summary>
-
-```powershell
-docker build -f src/Vais.Agents.Runtime.Host/Dockerfile -t vais-agents-runtime:local .
-dotnet pack Vais.Agents.sln --configuration Release --output artifacts/packages
-dotnet tool install -g Vais.Agents.Cli --version 0.0.1-alpha --add-source ./artifacts/packages
-
-docker run -d --name vais -p 8080:8080 `
-    -e OPENAI_API_KEY `
-    -v /var/run/docker.sock:/var/run/docker.sock `
-    vais-agents-runtime:local
-do { Start-Sleep -Seconds 1 } until ((Invoke-WebRequest -UseBasicParsing http://localhost:8080/healthz -ErrorAction SilentlyContinue).StatusCode -eq 200)
-
-vais config set-context local --server http://localhost:8080
-vais config use-context local
-```
-
-</details>
-
-Save the following as `planner.yaml`:
+A support team wants shorter answers. Will the bot still help a customer who was charged twice? The [support bot manifest](samples/EvalContinuousMonitor/agent.yaml) starts with this prompt.
 
 ```yaml
-apiVersion: vais.agents/v1
-kind: Agent
-metadata:
-  id: planner
-  version: "1.0"
-spec:
-  model:
-    provider: openai
-    id: gpt-4o-mini
-    apiKeyRef: secret://env/OPENAI_API_KEY
-  systemPrompt:
-    inline: "Be concise."
-  handler:
-    typeName: declarative
-  protocols:
-    - kind: Http
+systemPrompt:
+  inline: |
+    You are a helpful customer support assistant.
+    Acknowledge the customer's issue, then propose a concrete next step.
+    Keep replies under 80 words.
 ```
 
-Apply and invoke:
+Run the same evaluation suite before and after changing the word limit. Use `vais eval diff` to see which cases regressed. The [evaluation guide](docs/agent-developer/evaluate-an-agent.md#step-6--baseline-and-diff) illustrates one possible outcome.
 
-```bash
-vais apply -f planner.yaml
-vais invoke planner --text "What is the capital of France?"
-```
+| Support request | Original prompt | Shorter prompt |
+| --- | --- | --- |
+| Request a refund | Pass | Pass |
+| Report a duplicate charge | Pass | **Fail** — helpfulness fell below the 0.60 threshold |
+| Recover account access | Pass | Pass |
 
-The full multi-agent walk-through — planner → researcher → reporter graph with MCP fetch tools, observable gateways, and an optional Python plugin swap — is in [QUICKSTART.md](QUICKSTART.md).
+The team can now review the billing response before shipping the shorter prompt. [Try this comparison](#compare-two-runs).
 
 ## Inside the harness
 
-![Inside the harness](docs/images/harness.png)
+![An agent calls models and MCP tools through separate gateways. The host manages context, state, and telemetry.](docs/images/harness.png)
 
-*What surrounds your plugin code on every turn. You author the plugin; everything else is the harness.*
+For a declarative agent, the harness assembles the prompt and history, calls the model, dispatches tool requests, and feeds results back to the model until it has an answer or reaches a configured limit.
 
-Plugin code is the only thing you author. Everything else — input shaping, history persistence, LLM and tool call governance, observability, durability across silo restart — is the runtime. Custom middleware plugs in at the marked seams.
+- **Control model calls.** Share an [LLM gateway](docs/concepts/gateway-config-control-plane.md) across agents for logging, rate limits, and fallback.
+- **Control tool calls.** Use the [MCP gateway](docs/guides/gate-tool-calls-with-the-tool-gateway.md) to validate arguments, restrict tools, and bound response size.
+- **Bound each run.** Set [budgets](docs/reference/budget.md) for model turns, tool calls, tokens, and elapsed time. The loop checks elapsed time between turns.
 
-## Examples
+## Try the agent loop
 
-Three shapes of what you can build, each self-contained.
-
-<details><summary><b>1. Single declarative agent with an MCP tool</b></summary>
-
-```yaml
-# researcher.yaml — agent registered to use an MCP fetch server
-apiVersion: vais.agents/v1
-kind: Agent
-metadata:
-  id: researcher
-  version: "1.0"
-spec:
-  model:
-    provider: openai
-    id: gpt-4o-mini
-    apiKeyRef: secret://env/OPENAI_API_KEY
-  systemPrompt:
-    inline: |
-      For each user question, fetch a relevant URL and summarise
-      what you found in 2-3 sentences. Cite the URL.
-  handler: { typeName: declarative }
-  protocols:
-    - kind: Http
-  mcpServers:
-    - name: mcp-fetch
-      transport: registered
-  tools:
-    - name: fetch
-      source: mcp:mcp-fetch
-```
-
-```bash
-vais apply -f researcher.yaml
-vais invoke researcher --text "What's on example.com?"
-```
-
-The model decides to call `fetch`, the runtime routes it through the MCP gateway middleware chain (logging, OTel, rate limit, response truncation), the agent summarises what it found. ~20 lines of YAML, zero C# code.
-
-</details>
-
-<details><summary><b>2. Multi-agent pipeline (graph)</b></summary>
-
-```yaml
-# research-pipeline.yaml — plan → research → report
-apiVersion: vais.agents/v1
-kind: AgentGraph
-metadata:
-  id: research-pipeline
-  version: "1.0"
-spec:
-  entry: plan
-  nodes:
-    - { id: plan,     kind: Agent, ref: { id: planner,    version: "1.0" } }
-    - { id: research, kind: Agent, ref: { id: researcher, version: "1.0" } }
-    - { id: report,   kind: Agent, ref: { id: reporter,   version: "1.0" } }
-    - { id: end,      kind: End }
-  edges:
-    - { from: plan,     to: research }
-    - { from: research, to: report }
-    - { from: report,   to: end }
-```
-
-```bash
-vais invoke-graph research-pipeline \
-  --initial-state '{"query": "Why is the sky blue?"}' \
-  --stream
-```
-
-Event stream: `graph.started → node.started plan → node.completed plan → … → graph.completed`. Each node's output flows into the next via state bindings. Graph runs persist in Orleans grains — pod rolls and silo restarts resume where they left off.
-
-</details>
-
-<details><summary><b>3. <em>Optional</em>: Embed primitives in an existing .NET app (library mode) — for cases where running the full runtime is overkill: a console tool, a one-off batch job</b></summary>
-
-```csharp
-using Microsoft.SemanticKernel;
-using Vais.Agents;
-using Vais.Agents.Ai.SemanticKernel;
-using Vais.Agents.Core;
-
-var kernel = Kernel.CreateBuilder()
-    .AddOpenAIChatCompletion("gpt-4o-mini", Environment.GetEnvironmentVariable("OPENAI_API_KEY")!)
-    .Build();
-
-var agent = new StatefulAiAgent(
-    new SkCompletionProvider(kernel),
-    new StatefulAgentOptions { SystemPrompt = "Be concise." });
-
-Console.WriteLine(await agent.AskAsync("What is the capital of France?"));
-Console.WriteLine(await agent.AskAsync("And its population?"));  // History carries.
-```
-
-Swap `SkCompletionProvider` for `MafCompletionProvider` to run the same agent against Microsoft Agent Framework — one `using` change, same agent class.
-
-</details>
-
-## Documentation
-
-Full docs live under **[`docs/`](docs/index.md)**. Sections by audience:
-
-- **[Agent developer](docs/agent-developer/index.md)** — build agents.
-- **[DevOps / admin](docs/devops/index.md)** — run the runtime.
-- **[Deep agent development](docs/deep-development/index.md)** — author plugins.
-- **[Extensions](docs/extensions/index.md)** — customize the runtime's seams.
-- **[Library mode](docs/library-mode/index.md)** — embed primitives in a .NET app.
-
-Plus [Concepts](docs/index.md#concepts) for the design model and [Reference](docs/index.md#reference) for lookup tables.
-
-## Built on / interoperates with
-
-| Built on | Interoperates with |
-|---|---|
-| .NET 10 · Orleans · Microsoft.Extensions.AI · ASP.NET Core · KubeOps · Spectre.Console | Microsoft Agent Framework · Semantic Kernel · OpenAI · Anthropic · Azure OpenAI · Model Context Protocol (MCP) · Agent-to-Agent (A2A) · OpenTelemetry · Langfuse · Prometheus · OPA · Redis · Postgres |
-
-## Building
-
-Requires **.NET 10 SDK**.
-
-Run any sample end-to-end from a fresh clone:
+Use the [.NET 10 SDK](global.json) to run a scripted weather agent in memory. This example needs neither Docker nor an API key. It exercises the same agent loop that the host uses for declarative agents.
 
 ```bash
 git clone https://github.com/VitalyChashin/vais-runtime.git
-cd <repo>
-dotnet pack Vais.Agents.sln --configuration Release --output artifacts/packages
-OPENAI_API_KEY=sk-... dotnet run --project samples/HelloAgent
+cd vais-runtime
 ```
 
-The `dotnet pack` step populates the local NuGet feed under `artifacts/packages/` that samples consume from via `NuGet.config`. Most samples use scripted fake completion providers and don't need `OPENAI_API_KEY`; the `HelloAgent` sample calls a real OpenAI endpoint so the key is required for that one.
-
-Standalone build + test:
+Build the four local packages at the version pinned by [HelloStreamingTools](samples/HelloStreamingTools/HelloStreamingTools.csproj). The commands work in Bash and PowerShell.
 
 ```bash
-dotnet build Vais.Agents.sln
-dotnet test  Vais.Agents.sln
+dotnet pack src/Vais.Agents.Abstractions -c Release -o artifacts/packages -p:Version=0.15.0-preview
+dotnet pack src/Vais.Agents.Control.Abstractions -c Release -o artifacts/packages -p:Version=0.15.0-preview
+dotnet pack src/Vais.Agents.Core -c Release -o artifacts/packages -p:Version=0.15.0-preview
+dotnet pack src/Vais.Agents.Hosting.InMemory -c Release -o artifacts/packages -p:Version=0.15.0-preview
+dotnet run --project samples/HelloStreamingTools
 ```
 
-Pinned deps resolve to SK 1.74, MAF 1.1, MEAI 10.5, Orleans 10.1, OpenAI 2.10. `Microsoft.Extensions.VectorData.Abstractions` is held at 10.1.0 because the SK 1.74 InMemory preview connector (used in tests) was built against that surface; lift in lockstep with SK.Connectors.InMemory.
+Watch for `ToolCallStarted` and `ToolCallCompleted` between the two parts of the answer. The [sample](samples/HelloStreamingTools/Program.cs) ends with these counts.
 
-## Contributing
+```text
+tool invocations: 1
+session turns: 2 (user + final assistant)
+```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). The project is under active design — breaking changes to public API are expected until the first tagged alpha.
+## Run the server
 
-## License
+For the support bot, use Docker, the [.NET 10 SDK](global.json), and an `OPENAI_API_KEY` set in your shell. Model calls use your OpenAI account. From the [repository root](#try-the-agent-loop), build the image and install the CLI. Skip the two CLI setup commands if you already have this version of `vais` on your path.
 
-[Apache 2.0](LICENSE).
+> **Build note.** NuGet audit can block the server and CLI builds with `NU1903` for dependencies pinned in [Directory.Packages.props](Directory.Packages.props). The [scripted demo](#try-the-agent-loop) uses a smaller set of packages and runs independently.
+
+```bash
+docker build -f src/Vais.Agents.Runtime.Host/Dockerfile -t vais-agents-runtime:local .
+dotnet pack src/Vais.Agents.Cli -c Release -o artifacts/packages
+dotnet tool install -g Vais.Agents.Cli --version 0.0.1-alpha --add-source ./artifacts/packages
+docker run --rm -d --name vais -p 127.0.0.1:8080:8080 -e OPENAI_API_KEY vais-agents-runtime:local
+```
+
+Wait for `http://127.0.0.1:8080/readyz` to report `Healthy`. Use `docker logs vais` to inspect startup. Then connect the CLI, publish the support bot, and ask it about a duplicate charge.
+
+```bash
+vais config set-context local --server http://127.0.0.1:8080
+vais config use-context local
+vais apply -f samples/EvalContinuousMonitor/agent.yaml
+vais invoke support-bot --session billing-demo --text "I was charged twice for plan Pro last Tuesday."
+```
+
+Look for an acknowledgment and a concrete next step. You can also connect [Vais Workbench](workbench/docs/quickstart.md) to `http://127.0.0.1:8080` to browse manifests, deploy changes, and test agents from a desktop app.
+
+## Deploy a graph
+
+On the same server, publish two agents and [a graph](samples/graph-yaml-authored/qa-pipeline.yaml) that classifies the question and generates a reply. Use Bash for the inline JSON below.
+
+```bash
+vais apply -f samples/graph-yaml-authored/classifier.yaml
+vais apply -f samples/graph-yaml-authored/responder.yaml
+vais apply -f samples/graph-yaml-authored/qa-pipeline.yaml
+vais invoke-graph qa-pipeline --initial-state '{"input":"Why is the sky blue?"}' --stream
+```
+
+Watch the `classify` and `respond` nodes run in sequence. For a planner, researcher, and reporter with an MCP fetch tool and shared gateways, see the [multi-agent quickstart](QUICKSTART.md). It uses a separate Docker Compose stack on port 8080.
+
+## Compare two runs
+
+1. With the support bot deployed, [define and apply the three-case evaluation suite](docs/agent-developer/evaluate-an-agent.md#step-2--author-the-suite). It targets the same `support-bot` ID.
+2. Run `vais eval run support-bot-regression --wait` and save the printed `evalRunId`.
+3. Change the word limit in [the prompt](samples/EvalContinuousMonitor/agent.yaml). Reapply the agent with `vais apply -f samples/EvalContinuousMonitor/agent.yaml` and run the same suite again.
+4. Compare the IDs with `vais eval diff <base-run-id> <candidate-run-id>`. Use `vais eval results <candidate-run-id> -o junit` to export a CI report.
+
+For a suite that also checks whether the agent searched a knowledge base, see [EvalRegression](samples/EvalRegression/README.md). It needs an MCP server with a `search_kb` tool.
+
+### Investigate a failure
+
+With the [run health stores](docs/guides/diagnose-over-mcp.md) configured, inspect a graph run with `vais diagnose run <graph-id> <run-id>` or query `/design-mcp` from a coding assistant. The [failure taxonomy](docs/concepts/failure-taxonomy.md) helps distinguish a failed tool call from a poor answer.
+
+Operators can [review proposed recipes](docs/guides/induce-and-approve-recipes.md) and [publish recurring failure patterns](docs/guides/failure-prior-induction.md) for future agent authors. These opt-in workflows require additional storage and configuration.
+
+### Clean up
+
+Run `docker stop vais` to remove the demo container and free port 8080. This discards its in-memory state.
+
+## Deployment and persistence
+
+![The CLI and Kubernetes operator publish manifests to an Orleans host that connects to model APIs, MCP servers, storage, and telemetry backends.](docs/images/deployment.png)
+
+| Decision | Options |
+| --- | --- |
+| Where to run | [Docker and Compose](docs/devops/deploy-runtime-on-docker.md) or [Kubernetes](docs/devops/deploy-runtime-on-kubernetes.md) with an optional [operator](docs/concepts/kubernetes-operator.md) |
+| What to persist | Local memory by default. Configure [PostgreSQL](docs/devops/add-postgres-persistence.md) or [Redis](docs/devops/add-redis-persistence.md) for persistent grain state. |
+| Who can act | Configure [OIDC](docs/guides/configure-oidc-identity.md) and [OPA policies](docs/guides/gate-agents-with-opa.md) before sharing the service. Both are optional in the local setup. |
+| What to observe | [OpenTelemetry and Langfuse](docs/devops/wire-langfuse.md) for traces and [Prometheus and Grafana](docs/devops/wire-prometheus-and-grafana.md) for metrics |
+
+With persistent storage, the host can recover saved conversation history and [resume a graph from a checkpoint](docs/guides/run-resumable-graphs-on-orleans.md). Treat resumption as an explicit operation. Serialize resume requests for the same pause and make external writes idempotent. A checkpoint alone cannot guarantee that an interrupted tool call runs exactly once.
+
+## Documentation
+
+- **Build agents** with the [developer tutorials](docs/agent-developer/index.md), [samples](samples/README.md), and [manifest reference](docs/reference/manifest-schema.md).
+- **Extend the harness** with [C#, Python, or container plugins](docs/deep-development/index.md) and [custom middleware](docs/extensions/index.md).
+- **Connect applications** through the [OpenAI-compatible gateway](docs/guides/expose-openai-compatible-gateway.md), [MCP](docs/guides/host-agents-as-mcp-tools.md), or [A2A](docs/guides/delegate-to-a2a-remote-agent.md).
+- **Operate the service** with the [DevOps guides](docs/devops/index.md), [CLI reference](docs/reference/cli-subcommands.md), and [runtime configuration](docs/reference/runtime-configuration.md).
+- **Embed the .NET libraries** with [Microsoft Agent Framework or Semantic Kernel](docs/library-mode/index.md). The [package reference](docs/reference/packages.md) lists the `Vais.Agents.*` packages.
+
+## Building and contributing
+
+From the repository root, run the same build and test steps as [CI](.github/workflows/ci.yml).
+
+```bash
+dotnet restore Vais.Agents.sln
+dotnet build Vais.Agents.sln --configuration Release --no-restore
+dotnet test Vais.Agents.sln --configuration Release --no-build
+```
+
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Apache 2.0 license](LICENSE)
