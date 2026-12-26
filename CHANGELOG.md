@@ -635,6 +635,7 @@ Version scheme: `0.X.0-preview` where X is the pillar number. Breaking changes a
 
 ### Changed
 
+- Reorganized the README around the server-side agent harness, a key-free tool call, and a support bot regression check. Updated the multi-agent quickstart to use paths relative to the cloned repository.
 - **Migrated the solution to .NET 10 (`net10.0`).** All `src/`, `tests/`, and `samples/` projects
   moved from `net9.0` to `net10.0`; SDK pinned via a new `global.json` (`10.0`, `rollForward:
   latestFeature`). Language version stays `latest` (now C# 14).

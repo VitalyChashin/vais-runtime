@@ -51,7 +51,7 @@ Clone and enter the repo.
 
 ```bash
 git clone https://github.com/VitalyChashin/vais-runtime.git
-cd <repo>/agentic
+cd vais-runtime
 ```
 
 ---
@@ -66,23 +66,23 @@ docker build -f src/Vais.Agents.Runtime.Host/Dockerfile -t vais-agents-runtime:l
 
 > **Where does the MCP fetch server come from?** The runtime supervises it in step 3 — you don't need to build or run it yourself. `samples/mcp-fetch-container/` ships a thin Dockerfile + bridge that wraps the official `mcp-server-fetch` PyPI package (which only speaks stdio) behind an HTTP MCP bridge; the runtime builds the image on `vais apply` and manages the container lifecycle. See [§3 below](#3-apply-the-gateway-configs-and-register-the-mcp-server-2-min).
 
-Create a working directory.
+Create a working directory inside the clone. The sample paths below are relative to this directory.
 
 ```bash
-mkdir -p ~/quickstart
-cd ~/quickstart
+mkdir -p artifacts/quickstart
+cd artifacts/quickstart
 ```
 
 <details><summary>PowerShell</summary>
 
 ```powershell
-New-Item -ItemType Directory -Force -Path "$HOME/quickstart"
-Set-Location "$HOME/quickstart"
+New-Item -ItemType Directory -Force -Path artifacts/quickstart
+Set-Location artifacts/quickstart
 ```
 
 </details>
 
-Save this as `docker-compose.yaml` in `~/quickstart/` — runtime only, with the wiring needed so the runtime can supervise both step-3 container MCP servers and step-6 container plugins.
+Save the following as `docker-compose.yaml` in `artifacts/quickstart/`. This configures the runtime to supervise the MCP server in step 3 and the optional plugin in step 6.
 
 ```yaml
 networks:
@@ -159,12 +159,14 @@ The PowerShell `curl` alias points at `Invoke-WebRequest`; `curl.exe` is the rea
 
 ## 2. Install and point the CLI (1 min)
 
-The CLI is not yet published to nuget.org. Build it from source out of this repo (you are already in `<repo>/agentic`):
+If you installed the CLI from the [README](README.md#run-the-server), skip to the context commands below. Otherwise, build it from the repository root and return to the working directory.
 
 ```bash
+cd ../..
 dotnet pack src/Vais.Agents.Cli/Vais.Agents.Cli.csproj -c Release -o ./nupkgs
-dotnet tool install -g --add-source ./nupkgs Vais.Agents.Cli
-vais version                                            # → vais v0.0.1
+dotnet tool install -g --add-source ./nupkgs Vais.Agents.Cli --version 0.0.1-alpha
+cd artifacts/quickstart
+vais version
 ```
 
 Point the CLI at the running runtime and list agents.
@@ -183,7 +185,7 @@ If `vais` is not on PATH, add `~/.dotnet/tools` to your shell profile (Linux/mac
 
 The runtime validates `llmGatewayRef`, `mcpGatewayRef`, and `mcpServers[*].name` **eagerly** when an agent is applied — so gateways and servers must exist first.
 
-Save these three files in a working directory (e.g. `~/quickstart/`).
+Save these three files alongside `docker-compose.yaml` in `artifacts/quickstart/`.
 
 **`llm-gateway.yaml`** — structured logging, OTel spans, and Prometheus counters on every LLM call.
 
@@ -235,7 +237,7 @@ spec:
   mcpGatewayRef: demo-mcp-governance
   container:
     build:
-      context: <repo>/agentic/samples/mcp-fetch-container   # absolute path; CLI builds the image
+      context: ../../samples/mcp-fetch-container   # relative to mcp-fetch-server.yaml
     env:
       MCP_STDIO_CMD: "python -m mcp_server_fetch"
 ```
@@ -491,7 +493,7 @@ samples/quickstart-python-planner/
 `vais apply -f` reads `spec.build`, builds the image locally (skipped if the tag already exists), and registers the plugin with the running runtime in one shot. No separate `docker build` step needed.
 
 ```bash
-vais apply -f <repo>/agentic/samples/quickstart-python-planner/plugin.yaml
+vais apply -f ../../samples/quickstart-python-planner/plugin.yaml
 # vais-quickstart-planner:1.0 built ✓
 # quickstart-python-planner created (container-plugin, version 1.0)
 ```
@@ -499,7 +501,7 @@ vais apply -f <repo>/agentic/samples/quickstart-python-planner/plugin.yaml
 <details><summary>PowerShell</summary>
 
 ```powershell
-vais apply -f "<repo>/agentic/samples/quickstart-python-planner/plugin.yaml"
+vais apply -f ../../samples/quickstart-python-planner/plugin.yaml
 ```
 
 </details>
@@ -554,11 +556,11 @@ You'll see the same event sequence — but the `plan` node now executes inside t
 
 ### 6c. Iterate with `vais apply`
 
-Edit `samples/quickstart-python-planner/server.py` — change the system prompt to ask for **five** sub-questions instead of three. Bump `spec.image` in `plugin.yaml` to `:1.1`, then re-apply:
+Edit `../../samples/quickstart-python-planner/server.py` to ask for **five** sub-questions instead of three. Bump `spec.image` in the adjacent `plugin.yaml` to `:1.1`, then reapply it.
 
 ```bash
 # Edit plugin.yaml: spec.image: vais-quickstart-planner:1.1
-vais apply -f <repo>/agentic/samples/quickstart-python-planner/plugin.yaml
+vais apply -f ../../samples/quickstart-python-planner/plugin.yaml
 # → builds :1.1 (new tag), PATCHes the runtime, drain-replace happens
 ```
 
@@ -568,12 +570,12 @@ For CI pipelines that build and push separately:
 
 ```bash
 vais plugin-build --image vais-quickstart-planner:1.1 --push
-vais apply -f <repo>/agentic/samples/quickstart-python-planner/plugin.yaml --no-build
+vais apply -f ../../samples/quickstart-python-planner/plugin.yaml --no-build
 ```
 
 For Kubernetes deployments, `vais plugin-deploy` uses the embedded Helm chart.
 
-> Background and design rationale: [`research/plugin-container-model-2026-05-08.md`](../research/plugin-container-model-2026-05-08.md). Production deployment guide: [`docs/guides/package-a-python-agent.md`](docs/guides/package-a-python-agent.md).
+> See [how container plugins work](docs/concepts/container-plugins.md) and [how to package a Python agent](docs/guides/package-a-python-agent.md).
 
 ---
 
