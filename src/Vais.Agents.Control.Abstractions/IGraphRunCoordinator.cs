@@ -51,10 +51,15 @@ public interface IGraphRunCoordinator
     /// </summary>
     ValueTask<bool> TryStartAsync(string runId, string graphId, string version, CancellationToken ct = default);
 
-    /// <summary>
-    /// Re-register a run that is resuming from an interrupt. Unconditional — resume reuses an
-    /// existing run id and must not be rejected as a conflict.
-    /// </summary>
+    /// <summary>Reserve a resume slot. The checkpointer authorizes execution after this succeeds.</summary>
+    ValueTask<bool> TryStartAttemptAsync(string runId, string graphId, string version, string attemptId, CancellationToken ct = default)
+        => TryStartAsync(runId, graphId, version, ct);
+
+    /// <summary>Release the registration only if it still belongs to this attempt.</summary>
+    ValueTask CompleteAttemptAsync(string runId, string attemptId, GraphRunOutcome outcome, CancellationToken ct = default)
+        => CompleteAsync(runId, outcome, ct);
+
+    /// <summary>Legacy unconditional registration. Use conditional registration for resume.</summary>
     ValueTask MarkActiveAsync(string runId, string graphId, string version, CancellationToken ct = default);
 
     /// <summary>Request cancellation of a run. Durable and reachable from any host.</summary>

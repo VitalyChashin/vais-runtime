@@ -292,7 +292,7 @@ public sealed class AgentGraphLifecycleManager : IAgentGraphLifecycleManager
         ArgumentNullException.ThrowIfNull(request);
 
         var (manifest, entry, checkpoint) = await PrepareResumeAsync(handle, request, ct).ConfigureAwait(false);
-        await _coordinator.MarkActiveAsync(request.RunId, handle.GraphId, handle.Version, ct).ConfigureAwait(false);
+        var attemptId = checkpoint.ResumeAttemptId!;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _localCts[request.RunId] = cts;
         _ = WatchForCancellationAsync(request.RunId, cts);
@@ -318,8 +318,8 @@ public sealed class AgentGraphLifecycleManager : IAgentGraphLifecycleManager
         }
         finally
         {
-            _localCts.TryRemove(request.RunId, out _);
-            await _coordinator.CompleteAsync(request.RunId, outcome, CancellationToken.None).ConfigureAwait(false);
+            _localCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(request.RunId, cts));
+            await _coordinator.CompleteAttemptAsync(request.RunId, attemptId, outcome, CancellationToken.None).ConfigureAwait(false);
             if (errorType is not null) entry.RecordError();
             await AuditAsync(PolicyOperation.GraphResume, handle.GraphId, handle.Version, SynthesizePrincipal(), allowed: true, denyReason: null, errorType).ConfigureAwait(false);
         }
@@ -335,7 +335,7 @@ public sealed class AgentGraphLifecycleManager : IAgentGraphLifecycleManager
         ArgumentNullException.ThrowIfNull(request);
 
         var (manifest, entry, checkpoint) = await PrepareResumeAsync(handle, request, ct).ConfigureAwait(false);
-        await _coordinator.MarkActiveAsync(request.RunId, handle.GraphId, handle.Version, ct).ConfigureAwait(false);
+        var attemptId = checkpoint.ResumeAttemptId!;
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         _localCts[request.RunId] = cts;
         _ = WatchForCancellationAsync(request.RunId, cts);
@@ -371,8 +371,8 @@ public sealed class AgentGraphLifecycleManager : IAgentGraphLifecycleManager
         }
         finally
         {
-            _localCts.TryRemove(request.RunId, out _);
-            await _coordinator.CompleteAsync(request.RunId,
+            _localCts.TryRemove(new KeyValuePair<string, CancellationTokenSource>(request.RunId, cts));
+            await _coordinator.CompleteAttemptAsync(request.RunId, attemptId,
                 completed ? GraphRunOutcome.Completed : interrupted ? GraphRunOutcome.Interrupted : GraphRunOutcome.Failed,
                 CancellationToken.None).ConfigureAwait(false);
             if (completed) entry.RecordComplete();
@@ -534,6 +534,10 @@ public sealed class AgentGraphLifecycleManager : IAgentGraphLifecycleManager
         {
             throw new GraphRunNotFoundException(handle.GraphId, request.RunId);
         }
+        if (checkpoint.GraphId != handle.GraphId || checkpoint.GraphVersion != manifest.Version)
+            throw new GraphRunNotFoundException(handle.GraphId, request.RunId);
+        if (checkpoint.ResumeAttemptId is not null)
+            throw new GraphRunConflictException(handle.GraphId, request.RunId);
         if (checkpoint.IsComplete)
         {
             throw new GraphAlreadyCompleteException(request.RunId);
@@ -545,7 +549,21 @@ public sealed class AgentGraphLifecycleManager : IAgentGraphLifecycleManager
                 request.InterruptId,
                 checkpoint.PendingInterruptId ?? "(none)");
         }
-        return (manifest, entry, checkpoint);
+        var attemptId = Guid.NewGuid().ToString("N");
+        if (!await _coordinator.TryStartAttemptAsync(request.RunId, handle.GraphId, handle.Version, attemptId, ct).ConfigureAwait(false))
+            throw new GraphRunConflictException(handle.GraphId, request.RunId);
+        try
+        {
+            // Interrupt IDs are unique per pause. Claim that revision durably before any node runs.
+            if (!await _checkpointer.TryClaimResumeAsync(checkpoint, attemptId, ct).ConfigureAwait(false))
+                throw new GraphRunConflictException(handle.GraphId, request.RunId);
+            return (manifest, entry, checkpoint with { ResumeAttemptId = attemptId });
+        }
+        catch
+        {
+            await _coordinator.CompleteAttemptAsync(request.RunId, attemptId, GraphRunOutcome.Failed, CancellationToken.None).ConfigureAwait(false);
+            throw;
+        }
     }
 
     private IAgentGraph<IDictionary<string, JsonElement>> BuildOrchestrator(

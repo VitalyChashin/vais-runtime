@@ -29,6 +29,14 @@ public sealed class OrleansGraphRunCoordinator : IGraphRunCoordinator
         => await Grain(runId).TryStartAsync(graphId, version).ConfigureAwait(false);
 
     /// <inheritdoc />
+    public async ValueTask<bool> TryStartAttemptAsync(string runId, string graphId, string version, string attemptId, CancellationToken ct = default)
+        => await Grain(runId).TryStartAttemptAsync(graphId, version, attemptId).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public async ValueTask CompleteAttemptAsync(string runId, string attemptId, GraphRunOutcome outcome, CancellationToken ct = default)
+        => await Grain(runId).CompleteAttemptAsync(attemptId).ConfigureAwait(false);
+
+    /// <inheritdoc />
     public async ValueTask MarkActiveAsync(string runId, string graphId, string version, CancellationToken ct = default)
         => await Grain(runId).MarkActiveAsync(graphId, version).ConfigureAwait(false);
 

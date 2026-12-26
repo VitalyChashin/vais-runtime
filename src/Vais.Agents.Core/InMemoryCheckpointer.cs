@@ -18,8 +18,23 @@ public sealed class InMemoryCheckpointer : IGraphCheckpointer
     public ValueTask SaveAsync(GraphCheckpoint checkpoint, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
-        _checkpoints[checkpoint.RunId] = checkpoint;
+        var saved = checkpoint.ForStorage();
+        _checkpoints.AddOrUpdate(checkpoint.RunId,
+            _ => checkpoint.ResumeAttemptId is null ? saved : throw new InvalidOperationException("Missing resume claim."),
+            (_, current) => current.ResumeAttemptId == checkpoint.ResumeAttemptId
+                ? saved : throw new InvalidOperationException("Stale checkpoint writer."));
         return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> TryClaimResumeAsync(GraphCheckpoint expected, string attemptId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(attemptId);
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(_checkpoints.TryGetValue(expected.RunId, out var current)
+            && current.CanResumeFrom(expected)
+            && _checkpoints.TryUpdate(expected.RunId,
+                current with { PendingInterruptId = null, ResumeAttemptId = attemptId }, current));
     }
 
     /// <inheritdoc />

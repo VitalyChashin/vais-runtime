@@ -415,3 +415,5 @@ override Vais.Agents.Control.RunHealthListItem.GetHashCode() -> int
 override Vais.Agents.Control.RunHealthListItem.ToString() -> string!
 static Vais.Agents.Control.RunHealthListItem.operator !=(Vais.Agents.Control.RunHealthListItem? left, Vais.Agents.Control.RunHealthListItem? right) -> bool
 static Vais.Agents.Control.RunHealthListItem.operator ==(Vais.Agents.Control.RunHealthListItem? left, Vais.Agents.Control.RunHealthListItem? right) -> bool
+Vais.Agents.Control.IGraphRunCoordinator.TryStartAttemptAsync(string! runId, string! graphId, string! version, string! attemptId, System.Threading.CancellationToken ct = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<bool>
+Vais.Agents.Control.IGraphRunCoordinator.CompleteAttemptAsync(string! runId, string! attemptId, Vais.Agents.Control.GraphRunOutcome outcome, System.Threading.CancellationToken ct = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask

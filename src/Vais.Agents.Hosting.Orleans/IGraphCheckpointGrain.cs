@@ -37,6 +37,9 @@ public interface IGraphCheckpointGrain : IGrainWithStringKey
     /// <summary>Upsert the checkpoint's serialized representation.</summary>
     Task SaveAsync(GraphCheckpointSurrogate checkpoint);
 
+    /// <summary>Consume the specified pause only if it is still the latest revision.</summary>
+    Task<bool> TryClaimResumeAsync(string expectedJson, string attemptId);
+
     /// <summary>Clear the checkpoint and deactivate on idle.</summary>
     Task ClearAsync();
 }

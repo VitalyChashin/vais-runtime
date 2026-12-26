@@ -2339,3 +2339,9 @@ Vais.Agents.NoOpFailurePriorEvalGate
 Vais.Agents.NoOpFailurePriorEvalGate.EvaluateAsync(Vais.Agents.RecipeProposal! prior, System.Threading.CancellationToken ct) -> System.Threading.Tasks.Task<(bool Passed, string? Reason)>!
 Vais.Agents.NoOpFailurePriorEvalGate.NoOpFailurePriorEvalGate() -> void
 static readonly Vais.Agents.NoOpFailurePriorEvalGate.Instance -> Vais.Agents.NoOpFailurePriorEvalGate!
+Vais.Agents.IGraphCheckpointer.TryClaimResumeAsync(Vais.Agents.GraphCheckpoint! expected, string! attemptId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<bool>
+Vais.Agents.GraphCheckpoint.ResumeAttemptId.get -> string?
+Vais.Agents.GraphCheckpoint.ResumeAttemptId.init -> void
+Vais.Agents.GraphCheckpoint.ForStorage() -> Vais.Agents.GraphCheckpoint!
+Vais.Agents.GraphCheckpoint.CanResumeFrom(Vais.Agents.GraphCheckpoint! expected) -> bool
+Vais.Agents.GraphCheckpoint.BindWriter(Vais.Agents.IGraphCheckpointer! store) -> Vais.Agents.IGraphCheckpointer!

@@ -155,7 +155,7 @@ public class MafGraphOrchestrator<TState> : IAgentGraph<TState>, IResumableAgent
     {
         ArgumentNullException.ThrowIfNull(context);
         IDictionary<string, JsonElement> bag = StateBagConverter.ToBag(initial);
-        await foreach (var _ in RunAsync(bag, context, resumeFromNodeId: null, resumedRunId: null, cancellationToken).ConfigureAwait(false))
+        await foreach (var _ in RunAsync(bag, context, resumeFromNodeId: null, resumed: null, cancellationToken).ConfigureAwait(false))
         {
             // Drain the event stream; state is mutated in-place on the passed `bag`.
         }
@@ -167,7 +167,7 @@ public class MafGraphOrchestrator<TState> : IAgentGraph<TState>, IResumableAgent
     {
         ArgumentNullException.ThrowIfNull(context);
         var bag = StateBagConverter.ToBag(initial);
-        return RunAsync(bag, context, resumeFromNodeId: null, resumedRunId: null, cancellationToken);
+        return RunAsync(bag, context, resumeFromNodeId: null, resumed: null, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -202,7 +202,7 @@ public class MafGraphOrchestrator<TState> : IAgentGraph<TState>, IResumableAgent
             bag["resume.payload"] = JsonSerializer.SerializeToElement(resumePayload);
         }
 
-        await foreach (var _ in RunAsync(bag, context, checkpoint.NextNodeId, checkpoint.RunId, cancellationToken).ConfigureAwait(false))
+        await foreach (var _ in RunAsync(bag, context, checkpoint.NextNodeId, checkpoint, cancellationToken).ConfigureAwait(false))
         {
             // Drain.
         }
@@ -237,7 +237,7 @@ public class MafGraphOrchestrator<TState> : IAgentGraph<TState>, IResumableAgent
         {
             bag["resume.payload"] = JsonSerializer.SerializeToElement(resumePayload);
         }
-        return RunAsync(bag, context, checkpoint.NextNodeId, checkpoint.RunId, cancellationToken);
+        return RunAsync(bag, context, checkpoint.NextNodeId, checkpoint, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -425,10 +425,10 @@ public class MafGraphOrchestrator<TState> : IAgentGraph<TState>, IResumableAgent
         IDictionary<string, JsonElement> state,
         AgentContext context,
         string? resumeFromNodeId,
-        string? resumedRunId,
+        GraphCheckpoint? resumed,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var runId = resumedRunId ?? _runIdFactory?.Invoke() ?? Guid.NewGuid().ToString("N");
+        var runId = resumed?.RunId ?? _runIdFactory?.Invoke() ?? Guid.NewGuid().ToString("N");
         var maxSteps = _manifest.MaxSteps ?? DefaultMaxSteps;
         var isResume = resumeFromNodeId is not null;
 
@@ -465,7 +465,7 @@ public class MafGraphOrchestrator<TState> : IAgentGraph<TState>, IResumableAgent
             bearerToken: _bearerToken,
             expressionEvaluator: _expressionEvaluator,
             startNodeId: resumeFromNodeId,
-            checkpointer: _checkpointer,
+            checkpointer: resumed?.BindWriter(_checkpointer!) ?? _checkpointer,
             inputMiddleware: _inputMiddleware,
             graphNodeComposer: _graphNodeComposer,
             logger: _logger);

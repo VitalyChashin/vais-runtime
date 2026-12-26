@@ -2270,10 +2270,9 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             return Results.BadRequest(new { error = "resume request body is required" });
         }
 
-        // Enforce that the path runId matches the body — path is canonical; body is optional convenience.
-        var effectiveRequest = string.IsNullOrEmpty(request.RunId)
-            ? request with { RunId = runId }
-            : request;
+        if (!string.IsNullOrEmpty(request.RunId) && request.RunId != runId)
+            return Results.BadRequest(new { error = "runId must match the route" });
+        var effectiveRequest = request with { RunId = runId };
 
         try
         {
@@ -2318,7 +2317,13 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             return;
         }
 
-        var effectiveRequest = string.IsNullOrEmpty(request.RunId) ? request with { RunId = runId } : request;
+        if (!string.IsNullOrEmpty(request.RunId) && request.RunId != runId)
+        {
+            http.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await http.Response.WriteAsJsonAsync(new { error = "runId must match the route" }, ct).ConfigureAwait(false);
+            return;
+        }
+        var effectiveRequest = request with { RunId = runId };
 
         var resolvedVersion = version ?? (await registry.GetAsync(id, version: null, ct).ConfigureAwait(false))?.Version;
         if (resolvedVersion is null)
@@ -2329,7 +2334,14 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
         }
 
         var handle = new AgentGraphHandle(id, resolvedVersion);
-        await StreamGraphEventsAsync(http, manager.ResumeStreamAsync(handle, effectiveRequest, ct), ct).ConfigureAwait(false);
+        try
+        {
+            await StreamGraphEventsAsync(http, manager.ResumeStreamAsync(handle, effectiveRequest, ct), ct, resume: true).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!http.Response.HasStarted && ex is not OperationCanceledException)
+        {
+            await WriteProblemAsync(http, ProblemDetailsMapping.ToResult(ex, http.Request.Path, id, PolicyOperation.GraphResume)).ConfigureAwait(false);
+        }
     }
 
     private static async Task<IResult> GraphCancelRunAsync(
@@ -2360,8 +2372,12 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
     private static async Task StreamGraphEventsAsync(
         HttpContext http,
         IAsyncEnumerable<AgentGraphEvent> events,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool resume = false)
     {
+        // Resume is lazy. Acquire the claim before committing a successful SSE response.
+        await using var iterator = events.GetAsyncEnumerator(ct);
+        var hasFirst = resume && await iterator.MoveNextAsync().ConfigureAwait(false);
         var heartbeat = http.RequestServices.GetService<IOptions<StreamingInvokeOptions>>()?.Value.HeartbeatInterval
                         ?? TimeSpan.FromSeconds(15);
         var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
@@ -2386,9 +2402,10 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
         {
             try
             {
-                await foreach (var evt in events.ConfigureAwait(false))
+                while (hasFirst || await iterator.MoveNextAsync().ConfigureAwait(false))
                 {
-                    var (eventName, dataJson) = AgentGraphEventSerializer.Serialize(evt);
+                    hasFirst = false;
+                    var (eventName, dataJson) = AgentGraphEventSerializer.Serialize(iterator.Current);
                     await channel.Writer.WriteAsync($"event: {eventName}\ndata: {dataJson}\n\n", writerCt).ConfigureAwait(false);
                 }
             }

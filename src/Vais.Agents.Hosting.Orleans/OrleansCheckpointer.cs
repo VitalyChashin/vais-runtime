@@ -49,6 +49,14 @@ public sealed class OrleansCheckpointer : IGraphCheckpointer
     }
 
     /// <inheritdoc />
+    public async ValueTask<bool> TryClaimResumeAsync(GraphCheckpoint expected, string attemptId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return await _grainFactory.GetGrain<IGraphCheckpointGrain>(expected.RunId)
+            .TryClaimResumeAsync(JsonSerializer.Serialize(expected), attemptId).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
     public async ValueTask<GraphCheckpoint?> LoadAsync(string runId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(runId);

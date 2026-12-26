@@ -123,7 +123,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
         ArgumentNullException.ThrowIfNull(context);
         IDictionary<string, JsonElement> bag = ToBag(initial);
 
-        await foreach (var _ in RunAsync(bag, context, startingNodeId: null, resumedRunId: null, hitlHandler: null, cancellationToken).ConfigureAwait(false))
+        await foreach (var _ in RunAsync(bag, context, startingNodeId: null, resumed: null, hitlHandler: null, cancellationToken).ConfigureAwait(false))
         {
             // Drain the event stream; state is mutated in-place via `bag`.
         }
@@ -136,7 +136,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
     {
         ArgumentNullException.ThrowIfNull(context);
         var bag = ToBag(initial);
-        return RunAsync(bag, context, startingNodeId: null, resumedRunId: null, hitlHandler: null, cancellationToken);
+        return RunAsync(bag, context, startingNodeId: null, resumed: null, hitlHandler: null, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -167,7 +167,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
             bag["resume.payload"] = JsonSerializer.SerializeToElement(resumePayload);
         }
 
-        await foreach (var _ in RunAsync(bag, context, checkpoint.NextNodeId, checkpoint.RunId, hitlHandler: null, cancellationToken).ConfigureAwait(false))
+        await foreach (var _ in RunAsync(bag, context, checkpoint.NextNodeId, checkpoint, hitlHandler: null, cancellationToken).ConfigureAwait(false))
         {
             // Drain.
         }
@@ -197,7 +197,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
         {
             bag["resume.payload"] = JsonSerializer.SerializeToElement(resumePayload);
         }
-        return RunAsync(bag, context, checkpoint.NextNodeId, checkpoint.RunId, hitlHandler: null, cancellationToken);
+        return RunAsync(bag, context, checkpoint.NextNodeId, checkpoint, hitlHandler: null, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -210,7 +210,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(handleInterrupt);
         var bag = ToBag(initial);
-        return RunAsync(bag, context, startingNodeId: null, resumedRunId: null, hitlHandler: handleInterrupt, cancellationToken);
+        return RunAsync(bag, context, startingNodeId: null, resumed: null, hitlHandler: handleInterrupt, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -223,7 +223,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(handleInterrupt);
         IDictionary<string, JsonElement> bag = ToBag(initial);
-        await foreach (var _ in RunAsync(bag, context, startingNodeId: null, resumedRunId: null, hitlHandler: handleInterrupt, cancellationToken).ConfigureAwait(false))
+        await foreach (var _ in RunAsync(bag, context, startingNodeId: null, resumed: null, hitlHandler: handleInterrupt, cancellationToken).ConfigureAwait(false))
         {
             // Drain; GraphHitlAbortedException propagates naturally from the iterator.
         }
@@ -267,11 +267,12 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
         IDictionary<string, JsonElement> state,
         AgentContext context,
         string? startingNodeId,
-        string? resumedRunId,
+        GraphCheckpoint? resumed,
         Func<GraphInterrupted, CancellationToken, ValueTask<TState?>>? hitlHandler,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var runId = resumedRunId ?? _runIdFactory?.Invoke() ?? Guid.NewGuid().ToString("N");
+        var writer = resumed?.BindWriter(_checkpointer) ?? _checkpointer;
+        var runId = resumed?.RunId ?? _runIdFactory?.Invoke() ?? Guid.NewGuid().ToString("N");
         var maxSteps = _manifest.MaxSteps ?? DefaultMaxSteps;
         var nodesById = _manifest.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
         if (!nodesById.ContainsKey(_manifest.Entry))
@@ -357,7 +358,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
             // Terminal — End kind completes the graph.
             if (string.Equals(node.Kind, "End", StringComparison.Ordinal))
             {
-                await _checkpointer.SaveAsync(new GraphCheckpoint(
+                await writer.SaveAsync(new GraphCheckpoint(
                     runId, _manifest.Id, _manifest.Version, new Dictionary<string, JsonElement>(state),
                     NextNodeId: null, SuperStepIndex: superStep, PendingInterruptId: null,
                     IsComplete: true, CreatedAt: DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
@@ -376,7 +377,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
             if (string.Equals(node.Kind, "Interrupt", StringComparison.Ordinal) && !isResume)
             {
                 var interruptId = Guid.NewGuid().ToString("N");
-                await _checkpointer.SaveAsync(new GraphCheckpoint(
+                await writer.SaveAsync(new GraphCheckpoint(
                     runId, _manifest.Id, _manifest.Version, new Dictionary<string, JsonElement>(state),
                     NextNodeId: currentNodeId, SuperStepIndex: superStep, PendingInterruptId: interruptId,
                     IsComplete: false, CreatedAt: DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
@@ -516,7 +517,7 @@ public class InProcessGraphOrchestrator<TState> : IAgentGraph<TState>, IResumabl
                 }
 
                 // Persist per-super-step.
-                await _checkpointer.SaveAsync(new GraphCheckpoint(
+                await writer.SaveAsync(new GraphCheckpoint(
                     runId, _manifest.Id, _manifest.Version, new Dictionary<string, JsonElement>(state),
                     NextNodeId: currentNodeId, SuperStepIndex: superStep, PendingInterruptId: null,
                     IsComplete: false, CreatedAt: DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);

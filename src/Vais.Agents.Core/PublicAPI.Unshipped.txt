@@ -288,3 +288,4 @@ static Vais.Agents.Core.AgentContextClaims.operator ==(Vais.Agents.Core.AgentCon
 Vais.Agents.Core.ICallTokenService.Generate(string! runId, string! agentId, Vais.Agents.Core.AgentContextClaims! claims, int ttlSeconds) -> string!
 Vais.Agents.Core.ICallTokenService.Generate(string! runId, string! agentId, string! leaseId, Vais.Agents.Core.AgentContextClaims! claims, int ttlSeconds) -> string!
 Vais.Agents.Core.ICallTokenService.TryExtract(string! token, out string! runId, out string! agentId, out string! leaseId, out Vais.Agents.Core.AgentContextClaims? claims) -> bool
+Vais.Agents.Core.InMemoryCheckpointer.TryClaimResumeAsync(Vais.Agents.GraphCheckpoint! expected, string! attemptId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<bool>

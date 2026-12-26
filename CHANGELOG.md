@@ -83,6 +83,8 @@ Version scheme: `0.X.0-preview` where X is the pillar number. Breaking changes a
 
 ### Fixed
 
+- Claim a graph interrupt atomically before JSON or streaming resume. In-memory, Orleans and PostgreSQL checkpoints reject stale writers. Custom checkpointers must implement TryClaimResumeAsync and custom orchestrators must use checkpoint.BindWriter for resumed saves. After an interrupted write, reconcile the external result before manually recovering the run.
+
 - Update YAML, OpenAPI and Testcontainers dependencies to restore with NuGet auditing enabled. Make failure-search tests independent of the calendar and cover the inclusive 24-hour boundary.
 
 - **In-grain AgentContext identity propagation (commit `0cf3e3c`).** Caller
