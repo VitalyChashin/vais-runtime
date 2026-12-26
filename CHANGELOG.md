@@ -83,6 +83,8 @@ Version scheme: `0.X.0-preview` where X is the pillar number. Breaking changes a
 
 ### Fixed
 
+- Update YAML, OpenAPI and Testcontainers dependencies to restore with NuGet auditing enabled. Make failure-search tests independent of the calendar and cover the inclusive 24-hour boundary.
+
 - **In-grain AgentContext identity propagation (commit `0cf3e3c`).** Caller
   identity fields — `AllowedTools`, `PrivilegeLevel`, `AutonomyLevel`,
   `MaxChainDepth`, `Budget`, `UserId`, `TenantId`, `Scopes`, `BaselineRunId` —

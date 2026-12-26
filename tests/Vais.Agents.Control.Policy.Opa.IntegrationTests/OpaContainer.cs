@@ -29,7 +29,7 @@ internal sealed class OpaContainer : IAsyncDisposable
 
         _container = new ContainerBuilder(Image)
             .WithPortBinding(OpaPort, assignRandomHostPort: true)
-            .WithResourceMapping(regoPolicyPath, "/policies/policy.rego")
+            .WithResourceMapping(FilePath.Of(regoPolicyPath), FilePath.Of("/policies/policy.rego"))
             .WithCommand("run", "--server", "--addr", $":{OpaPort}", "/policies/policy.rego")
             .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(OpaPort).ForPath("/health")))
             .Build();
