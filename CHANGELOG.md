@@ -83,6 +83,12 @@ Version scheme: `0.X.0-preview` where X is the pillar number. Breaking changes a
 
 ### Fixed
 
+- Report container stream timeouts consistently when cancellation occurs between heartbeat reads.
+
+- Scope sessions to the ambient tenant and user. Before upgrading a tenant-aware host, migrate owned sessions to the new key format and quarantine ambiguous legacy keys. Unscoped session IDs starting with `~vais:` are now escaped.
+
+- Route JSON and SSE agent calls through the same policy, session, cancellation and audit path. Forward typed history through the SDK, Orleans, OpenAI-compatible gateway and isolated eval cases. An omitted history preserves the conversation and an empty list resets it. Streaming storage errors now fail the turn.
+
 - Claim a graph interrupt atomically before JSON or streaming resume. In-memory, Orleans and PostgreSQL checkpoints reject stale writers. Custom checkpointers must implement TryClaimResumeAsync and custom orchestrators must use checkpoint.BindWriter for resumed saves. After an interrupted write, reconcile the external result before manually recovering the run.
 
 - Update YAML, OpenAPI and Testcontainers dependencies to restore with NuGet auditing enabled. Make failure-search tests independent of the calendar and cover the inclusive 24-hour boundary.

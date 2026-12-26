@@ -38,6 +38,12 @@ public interface IAiAgent
     /// <exception cref="ArgumentException"><paramref name="userMessage"/> is null or whitespace.</exception>
     Task<string> AskAsync(string userMessage, CancellationToken cancellationToken = default);
 
+    /// <summary>Process a complete turn. Text-only plugins must explicitly opt in to replacing history.</summary>
+    Task<string> InvokeAsync(AgentInvocationRequest request, CancellationToken cancellationToken)
+        => request.InitialHistory is null
+            ? AskAsync(request.Text, cancellationToken)
+            : throw new NotSupportedException("This agent cannot replace its conversation history.");
+
     /// <summary>
     /// Clear all history. The system prompt (if any) is retained.
     /// </summary>

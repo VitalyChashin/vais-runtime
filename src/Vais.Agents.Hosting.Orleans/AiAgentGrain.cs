@@ -307,8 +307,14 @@ public sealed class AiAgentGrain : Grain, IAiAgentGrain
     }
 
     /// <inheritdoc />
-    public async Task<string> AskAsync(string userMessage)
+    public Task<string> AskAsync(string userMessage)
+        => InvokeAsync(new AgentInvocationRequest(userMessage), CancellationToken.None);
+
+    /// <inheritdoc />
+    public async Task<string> InvokeAsync(AgentInvocationRequest request, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var userMessage = request.Text;
         var agent = EnsureAgent();
         using var scope = _logger.BeginScope("{AgentId}", _agentId);
         var parentCtx = ActivityPropagation.ReadContext();
@@ -334,7 +340,7 @@ public sealed class AiAgentGrain : Grain, IAiAgentGrain
                 RunId = runId,
                 Message = userMessage,
             };
-            await RunInputMiddlewareAsync(inputCtx, _inputMiddleware, CancellationToken.None);
+            await RunInputMiddlewareAsync(inputCtx, _inputMiddleware, cancellationToken);
             inputMessage = inputCtx.Message;
         }
 
@@ -344,8 +350,15 @@ public sealed class AiAgentGrain : Grain, IAiAgentGrain
         {
             using (_contextSetter?.Push(incomingContext))
             {
-                reply = await agent.AskAsync(inputMessage);
+                reply = await agent.InvokeAsync(request with { Text = inputMessage }, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // The inner agent may already have appended the user turn. Reload the last committed conversation.
+            DeactivateOnIdle();
+            throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -368,11 +381,17 @@ public sealed class AiAgentGrain : Grain, IAiAgentGrain
     }
 
     /// <inheritdoc />
-    public async IAsyncEnumerable<AgentEvent> StreamAgentAsync(
-        string userMessage,
-        AgentContext context,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<AgentEvent> StreamAgentAsync(
+        string userMessage, AgentContext context, CancellationToken cancellationToken = default)
+        => StreamInvocationAsync(new AgentInvocationRequest(userMessage), context, cancellationToken);
+
+    /// <inheritdoc />
+    public async IAsyncEnumerable<AgentEvent> StreamInvocationAsync(
+        AgentInvocationRequest request, AgentContext context,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        var userMessage = request.Text;
         var agent = EnsureAgent();
         using var scope = _logger.BeginScope("{AgentId}", _agentId);
         using var activity = OrleansDiagnostics.ActivitySource.StartActivity("grain.stream");
@@ -394,34 +413,52 @@ public sealed class AiAgentGrain : Grain, IAiAgentGrain
         _logger.LogDebug("Turn starting (streaming) — agentId={AgentId} messageLen={MessageLen}", _agentId, userMessage.Length);
         var sw = Stopwatch.StartNew();
         using var _ctx = _contextSetter?.Push(context);
-        await foreach (var evt in streamingAgent.StreamAsync(userMessage, context, cancellationToken))
+        if (_inputMiddleware is { Length: > 0 })
         {
-            if (evt is TurnCompleted or TurnFailed)
+            var input = new AgentInputContext { AgentId = _agentId!, RunId = context.RunId, Message = userMessage };
+            await RunInputMiddlewareAsync(input, _inputMiddleware, cancellationToken);
+            request = request with { Text = input.Message };
+        }
+        var persisted = false;
+        try
+        {
+            await foreach (var evt in streamingAgent.StreamInvocationAsync(request, context, cancellationToken))
             {
-                _state.State.History = agent.History.ToList();
-                _state.State.SystemPrompt = agent.SystemPrompt;
-                if (agent is IOpaqueStateCarrier carrier)
-                    _state.State.OpaqueState = carrier.OpaqueState;
-                try
+                cancellationToken.ThrowIfCancellationRequested();
+                if (evt is TurnCompleted or TurnFailed)
                 {
-                    await _state.WriteStateAsync();
+                    _state.State.History = agent.History.ToList();
+                    _state.State.SystemPrompt = agent.SystemPrompt;
+                    if (agent is IOpaqueStateCarrier carrier)
+                        _state.State.OpaqueState = carrier.OpaqueState;
+                    try
+                    {
+                        await _state.WriteStateAsync();
+                        persisted = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                        _logger.LogError(ex, "Failed to persist agent state after streaming turn");
+                        throw;
+                    }
+                    if (evt is TurnCompleted tc && !string.IsNullOrEmpty(tc.AssistantText))
+                    {
+                        activity?.SetTag("gen_ai.completion", tc.AssistantText);
+                    }
+                    if (evt is TurnFailed)
+                    {
+                        activity?.SetStatus(ActivityStatusCode.Error);
+                        _logger.LogError("Turn failed (streaming) — agentId={AgentId} elapsedMs={ElapsedMs}", _agentId, sw.ElapsedMilliseconds);
+                    }
                 }
-                catch (Exception ex)
-                {
-                    activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                    _logger.LogError(ex, "Failed to persist agent state after streaming turn");
-                }
-                if (evt is TurnCompleted tc && !string.IsNullOrEmpty(tc.AssistantText))
-                {
-                    activity?.SetTag("gen_ai.completion", tc.AssistantText);
-                }
-                if (evt is TurnFailed)
-                {
-                    activity?.SetStatus(ActivityStatusCode.Error);
-                    _logger.LogError("Turn failed (streaming) — agentId={AgentId} elapsedMs={ElapsedMs}", _agentId, sw.ElapsedMilliseconds);
-                }
+                yield return evt;
             }
-            yield return evt;
+        }
+        finally
+        {
+            // A client may stop enumerating without receiving a terminal event.
+            if (!persisted) DeactivateOnIdle();
         }
         _logger.LogDebug("Turn completed (streaming) — agentId={AgentId} elapsedMs={ElapsedMs}", _agentId, sw.ElapsedMilliseconds);
     }

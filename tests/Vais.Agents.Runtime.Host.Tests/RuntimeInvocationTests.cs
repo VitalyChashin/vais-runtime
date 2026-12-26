@@ -14,6 +14,8 @@ using Vais.Agents.Control;
 using Vais.Agents.Control.Http;
 using Vais.Agents.Control.InProcess;
 using Vais.Agents.Core;
+using Vais.Agents.Eval;
+using Vais.Agents.Gateways.OpenAiCompat;
 using Vais.Agents.Hosting.Orleans;
 using Vais.Agents.Orchestration.Graph.MicrosoftAgentFramework;
 using Xunit;
@@ -57,7 +59,183 @@ public sealed class RuntimeInvocationTests : IClassFixture<RuntimeInvocationTest
             {
                 services.AddSingleton<ICompletionProvider, Probe>();
                 services.ConfigureAgentGrains();
+                services.AddSingleton<IEvalResultStore, LoggingEvalResultStore>();
+                services.AddSingleton<IAgentLifecycleManager>(sp =>
+                {
+                    var registry = new InMemoryAgentRegistry();
+                    registry.Register(new AgentManifest("eval-agent", "1.0", Handler: new AgentHandlerRef("declarative"),
+                        Protocols: [new ProtocolBinding("Http")], Tools: []));
+                    return new AgentLifecycleManager(registry, new OrleansAgentRuntime(sp.GetRequiredService<Orleans.IGrainFactory>()));
+                });
             });
+        }
+    }
+
+    [Fact]
+    public async Task Eval_cases_seed_their_own_conversation()
+    {
+        var suite = new EvalSuiteManifest("dialog", "1")
+        {
+            Spec = new EvalSuiteSpec
+            {
+                AgentId = "eval-agent",
+                Cases =
+                [
+                    new EvalCase { Id = "a", Input = "eval-first",
+                        InitialHistory = [new("user", "A"), new("assistant", "B")] },
+                    new EvalCase { Id = "b", Input = "eval-second" },
+                ],
+            },
+        };
+        var grain = cluster.GrainFactory.GetGrain<IEvalRunGrain>(Guid.NewGuid().ToString("N"));
+        await grain.StartAsync(JsonSerializer.Serialize(suite, JsonSerializerOptions.Web), "test");
+        Assert.Equal("User:A|Assistant:B|User:eval-first", await Probe.FirstCase.Task.WaitAsync(Timeout));
+        Assert.Equal("User:eval-second", await Probe.SecondCase.Task.WaitAsync(Timeout));
+    }
+
+    private ValueTask<AgentHandle> CreateAgentAsync() =>
+        agents.CreateAsync(new AgentManifest("test-agent", "1.0",
+            Handler: new AgentHandlerRef("declarative"), Protocols: [new ProtocolBinding("Http")], Tools: []));
+
+    [Fact]
+    public async Task Cancel_reaches_provider_inside_grain()
+    {
+        var agent = await CreateAgentAsync();
+        var call = agents.InvokeAsync(agent, new AgentInvocationRequest("block", "cancel")).AsTask();
+        await Probe.Entered.Task.WaitAsync(Timeout);
+        try
+        {
+            await agents.CancelAsync(agent with { Version = "latest" });
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(Timeout));
+            await Probe.Cancelled.Task.WaitAsync(Timeout);
+        }
+        finally { Probe.Release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task Invoke_replaces_history_before_the_current_question()
+    {
+        var agent = await CreateAgentAsync();
+        var request = new AgentInvocationRequest("C", "seed", InitialHistory: [("user", "A"), ("assistant", "B")]);
+        for (int i = 0; i < 2; i++)
+        {
+            await agents.InvokeAsync(agent, request);
+            Assert.Equal("User:A|Assistant:B|User:C", Probe.Last);
+        }
+    }
+
+    [Fact]
+    public async Task Json_and_stream_use_the_same_conversation()
+    {
+        await CreateAgentAsync();
+        using var host = await StartHostAsync();
+        using var http = host.GetTestClient();
+        await Turn("invoke", "one", "mixed", "User:one");
+        await Turn("invoke/stream", "two", "mixed", "User:one|Assistant:ok|User:two");
+        await Turn("invoke/stream", "other", "separate", "User:other");
+        await Turn("invoke", "three", "mixed", "User:one|Assistant:ok|User:two|Assistant:ok|User:three");
+
+        async Task Turn(string route, string text, string session, string expected)
+        {
+            using var reply = await http.PostAsJsonAsync("/v1/agents/test-agent/" + route,
+                new AgentInvocationRequest(text, session));
+            reply.EnsureSuccessStatusCode();
+            if (route.EndsWith("/stream", StringComparison.Ordinal))
+                Assert.Contains("event: turn.completed", await reply.Content.ReadAsStringAsync());
+            Assert.Equal(expected, Probe.Last);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Gateway_and_HTTP_preserve_replacement_history(bool stream)
+    {
+        await CreateAgentAsync();
+        using var host = await StartHostAsync();
+        using var client = host.GetTestClient();
+        var path = stream ? "/v1/agents/test-agent/invoke/stream" : "/v1/agents/test-agent/invoke";
+        var request = new AgentInvocationRequest("C", "wire", InitialHistory: [("user", "A"), ("assistant", "B")]);
+        using var reply = await client.PostAsJsonAsync(path, request);
+        reply.EnsureSuccessStatusCode();
+        Assert.Equal("User:A|Assistant:B|User:C", Probe.Last);
+
+        using var compat = await client.PostAsJsonAsync("/v1/chat/completions", new
+        {
+            model = "agent:test-agent", stream,
+            messages = new[]
+            {
+                new { role = "user", content = "first" },
+                new { role = "assistant", content = "second" },
+                new { role = "user", content = "third" },
+            },
+        });
+        compat.EnsureSuccessStatusCode();
+        if (stream) Assert.Contains("[DONE]", await compat.Content.ReadAsStringAsync());
+        Assert.Equal("User:first|Assistant:second|User:third", Probe.Last);
+    }
+
+    [Fact]
+    public async Task Empty_history_clears_and_invalid_history_leaves_the_conversation_intact()
+    {
+        var agent = await CreateAgentAsync();
+        await agents.InvokeAsync(agent, new AgentInvocationRequest("old", "reset"));
+        var invalid = new AgentInvocationRequest("bad", "reset", InitialHistory: [("user", "one"), ("invalid", "two")]);
+        await Assert.ThrowsAsync<ArgumentException>(() => agents.InvokeAsync(agent, invalid).AsTask());
+        await agents.InvokeAsync(agent, new AgentInvocationRequest("next", "reset"));
+        Assert.Equal("User:old|Assistant:ok|User:next", Probe.Last);
+        await agents.InvokeAsync(agent, new AgentInvocationRequest("new", "reset", InitialHistory: []));
+        Assert.Equal("User:new", Probe.Last);
+    }
+
+    [Fact]
+    public async Task Same_public_session_id_is_isolated_by_tenant_and_caller()
+    {
+        var accessor = new AsyncLocalAgentContextAccessor();
+        var manager = new AgentLifecycleManager(registry, runtime, contextAccessor: accessor);
+        var agent = await CreateAgentAsync();
+        await Turn("north", "alice", "A", "User:A");
+        await Turn("south", "alice", "B", "User:B");
+        await Turn("north", "bob", "C", "User:C");
+        await Turn("north", "alice", "D", "User:A|Assistant:ok|User:D");
+
+        async Task Turn(string tenant, string user, string text, string expected)
+        {
+            using var scope = accessor.Push(new AgentContext(TenantId: tenant, UserId: user));
+            var result = await manager.InvokeAsync(agent, new AgentInvocationRequest(text, "shared"));
+            Assert.Equal("shared", result.SessionId);
+            Assert.Equal(expected, Probe.Last);
+        }
+    }
+
+    [Fact]
+    public async Task Denied_stream_is_audited_once_before_any_provider_call()
+    {
+        await CreateAgentAsync();
+        var policy = new DenyInvoke();
+        using var host = await StartHostAsync(services =>
+            services.AddSingleton<IAgentLifecycleManager>(new AgentLifecycleManager(registry, runtime, policy, policy)));
+        using var client = host.GetTestClient();
+        Probe.Last = null;
+        using var reply = await client.PostAsJsonAsync("/v1/agents/test-agent/invoke/stream",
+            new AgentInvocationRequest("denied", "blocked"));
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, reply.StatusCode);
+        Assert.Null(Probe.Last);
+        var entry = Assert.Single(policy.Entries);
+        Assert.False(entry.Allowed);
+        Assert.Equal(PolicyOperation.Invoke, entry.Operation);
+    }
+
+    private sealed class DenyInvoke : IAgentPolicyEngine, IAuditLog
+    {
+        public List<AuditLogEntry> Entries { get; } = [];
+        public ValueTask<PolicyDecision> EvaluateAsync(PolicyOperation operation, AgentManifest? manifest,
+            AgentPrincipal? principal, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(PolicyDecision.Deny("blocked"));
+        public ValueTask AppendAsync(AuditLogEntry entry, CancellationToken cancellationToken = default)
+        {
+            Entries.Add(entry);
+            return ValueTask.CompletedTask;
         }
     }
 
@@ -73,12 +251,19 @@ public sealed class RuntimeInvocationTests : IClassFixture<RuntimeInvocationTest
                 services.AddSingleton<IAgentLifecycleManager>(agents);
                 configure?.Invoke(services);
                 services.AddAgentControlPlane();
+                services.AddOpenAiCompatGateway();
+                services.AddPassThroughIdentityResolver();
+                services.AddInMemoryModelRouter(_ => { });
                 services.AddRouting();
             });
             web.Configure(app =>
             {
                 app.UseRouting();
-                app.UseEndpoints(endpoints => endpoints.MapAgentControlPlane());
+                app.UseEndpoints(endpoints =>
+                {
+                    endpoints.MapAgentControlPlane();
+                    endpoints.MapOpenAiCompat();
+                });
             });
         }).StartAsync();
     }
@@ -158,6 +343,8 @@ public sealed class RuntimeInvocationTests : IClassFixture<RuntimeInvocationTest
         public static readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public static readonly TaskCompletionSource Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public static readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public static readonly TaskCompletionSource<string> FirstCase = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public static readonly TaskCompletionSource<string> SecondCase = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public static string? Last;
 
         private static void Capture(CompletionRequest request) =>
@@ -175,11 +362,17 @@ public sealed class RuntimeInvocationTests : IClassFixture<RuntimeInvocationTest
         public async Task<CompletionResponse> CompleteAsync(CompletionRequest request, CancellationToken cancellationToken = default)
         {
             Capture(request);
+            if (request.History.Last().Text == "eval-first") FirstCase.TrySetResult(Last!);
+            if (request.History.Last().Text == "eval-second") SecondCase.TrySetResult(Last!);
             if (request.History.Last().Text == "block")
             {
-                using var registration = cancellationToken.Register(() => Cancelled.TrySetResult());
                 Entered.TrySetResult();
-                await Release.Task.WaitAsync(Timeout, cancellationToken);
+                try { await Release.Task.WaitAsync(Timeout, cancellationToken); }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    Cancelled.TrySetResult();
+                    throw;
+                }
             }
             return new CompletionResponse("ok");
         }

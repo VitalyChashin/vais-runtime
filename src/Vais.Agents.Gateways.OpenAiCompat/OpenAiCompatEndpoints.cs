@@ -148,8 +148,9 @@ public static class OpenAiCompatEndpoints
                 return;
             }
             var agentId = oaiRequest.Model["agent:".Length..];
-            if (oaiRequest.Stream == true)
-                await HandleAgentStreamAsync(ctx, agentId, oaiRequest, agentCtx, ct).ConfigureAwait(false);
+            // Runtime-only hosts predate lifecycle routing. Never bypass a registered manager.
+            if (oaiRequest.Stream == true && ctx.RequestServices.GetService<IAgentLifecycleManager>() is null)
+                await HandleRuntimeOnlyStreamAsync(ctx, agentId, oaiRequest, agentCtx, ct).ConfigureAwait(false);
             else
                 await HandleAgentCompletionAsync(ctx, agentId, oaiRequest, agentCtx, ct).ConfigureAwait(false);
             return;
@@ -346,7 +347,29 @@ public static class OpenAiCompatEndpoints
         AgentInvocationResult result;
         try
         {
+            if (oaiRequest.Stream == true)
+            {
+                var streamId = $"chatcmpl-{Guid.NewGuid():N}";
+                await lifecycleManager.InvokeStreamAsync(handle, invocationRequest, agentCtx,
+                    (events, token) => WriteAgentEventSseAsync(ctx.Response, streamId, oaiRequest.Model, events, token), ct)
+                    .ConfigureAwait(false);
+                return;
+            }
             result = await lifecycleManager.InvokeAsync(handle, invocationRequest, ct).ConfigureAwait(false);
+        }
+        catch (AgentPolicyDeniedException ex)
+        {
+            await WriteErrorAsync(ctx.Response, StatusCodes.Status403Forbidden, "permission_denied", ex.Message, ct).ConfigureAwait(false);
+            return;
+        }
+        catch (NotSupportedException ex) when (!ctx.Response.HasStarted)
+        {
+            await WriteErrorAsync(ctx.Response, StatusCodes.Status400BadRequest, "invalid_request_error", ex.Message, ct).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception) when (ctx.Response.HasStarted)
+        {
+            throw;
         }
         catch (AgentBudgetExceededException ex)
         {
@@ -399,7 +422,7 @@ public static class OpenAiCompatEndpoints
 
     // ── Agent dispatch — streaming (OC-7) ────────────────────────────────────
 
-    private static async Task HandleAgentStreamAsync(
+    private static async Task HandleRuntimeOnlyStreamAsync(
         HttpContext ctx,
         string agentId,
         ChatCompletionRequest oaiRequest,
@@ -442,11 +465,15 @@ public static class OpenAiCompatEndpoints
         var lastUserText = messages[lastUserIndex].Content ?? "";
         var completionId = $"chatcmpl-{Guid.NewGuid():N}";
 
+        var history = BuildInitialHistory(messages, lastUserIndex);
+        var request = new AgentInvocationRequest(lastUserText, agentCtx.RunId,
+            InitialHistory: history.Count > 0 ? history : null);
+
         // Fallback: non-streaming agent → emit as single SSE response
         if (agent is not IStreamingAiAgent streamingAgent)
         {
             string text;
-            try { text = await agent.AskAsync(lastUserText, ct).ConfigureAwait(false); }
+            try { text = await agent.InvokeAsync(request, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
@@ -459,7 +486,7 @@ public static class OpenAiCompatEndpoints
         }
 
         // Streaming path
-        var events = streamingAgent.StreamAsync(lastUserText, agentCtx, ct);
+        var events = streamingAgent.StreamInvocationAsync(request, agentCtx, ct);
         await WriteAgentEventSseAsync(ctx.Response, completionId, oaiRequest.Model, events, ct).ConfigureAwait(false);
     }
 

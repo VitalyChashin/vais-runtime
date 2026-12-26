@@ -173,7 +173,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
 
     /// <summary>
     /// Invokes the agent from an <see cref="AgentInvocationRequest"/>. When
-    /// <see cref="AgentInvocationRequest.InitialHistory"/> is non-empty the session is
+    /// <see cref="AgentInvocationRequest.InitialHistory"/> is supplied the session is
     /// reset and seeded with those turns before processing <see cref="AgentInvocationRequest.Text"/>;
     /// this enables stateless multi-turn usage (OpenAI-compat path, edit/regenerate).
     /// When <see cref="AgentInvocationRequest.InitialHistory"/> is null the current
@@ -183,21 +183,42 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
     public async Task<string> InvokeAsync(AgentInvocationRequest request, CancellationToken cancellationToken = default)
 #pragma warning restore RS0026
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        if (request.InitialHistory is { Count: > 0 })
-        {
-            await _session.ResetAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var (role, content) in request.InitialHistory)
-            {
-                var chatRole = string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase)
-                    ? AgentChatRole.Assistant
-                    : AgentChatRole.User;
-                await _session.AppendAsync(new ChatTurn(chatRole, content), cancellationToken).ConfigureAwait(false);
-            }
-        }
-
+        await PrepareHistoryAsync(request, cancellationToken).ConfigureAwait(false);
         return await AskAsyncCore(request.Text, runIdOverride: null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async IAsyncEnumerable<AgentEvent> StreamInvocationAsync(AgentInvocationRequest request,
+        AgentContext context, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await PrepareHistoryAsync(request, cancellationToken).ConfigureAwait(false);
+        await foreach (var evt in StreamAsync(request.Text, context, cancellationToken).ConfigureAwait(false))
+            yield return evt;
+    }
+
+    private async Task PrepareHistoryAsync(AgentInvocationRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Text);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (request.InitialHistory is null) return;
+
+        // Materialize and validate the full replacement before mutating the session.
+        var turns = request.InitialHistory.Select(turn =>
+        {
+            ArgumentNullException.ThrowIfNull(turn.Content);
+            var role = turn.Role?.ToLowerInvariant() switch
+            {
+                "user" => AgentChatRole.User,
+                "assistant" => AgentChatRole.Assistant,
+                "system" => AgentChatRole.System,
+                _ => throw new ArgumentException("Unsupported initial history role.", nameof(request)),
+            };
+            return new ChatTurn(role, turn.Content);
+        }).ToArray();
+        await _session.ResetAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var turn in turns)
+            await _session.AppendAsync(turn, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<string> AskAsyncCore(string userMessage, string? runIdOverride, CancellationToken cancellationToken)
@@ -237,6 +258,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
         {
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 turnIndex++;
                 if (_budget.MaxTurns is int maxTurns && turnIndex > maxTurns)
                 {
@@ -258,8 +280,13 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
                 await RunInputGuardrailsAsync(candidate, context, cancellationToken).ConfigureAwait(false);
 
                 var response = await _pipeline.ExecuteAsync(
-                    async ct => await InvokeThroughFiltersAsync(candidate, ct).ConfigureAwait(false),
+                    async ct =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        return await InvokeThroughFiltersAsync(candidate, ct).ConfigureAwait(false);
+                    },
                     cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 lastResponse = response;
 
                 // Output middleware fires per LLM call (per OQ-5). Runs before the
@@ -319,6 +346,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
 
                 foreach (var toolCall in response.ToolCalls)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     totalToolCalls++;
                     if (_budget.MaxToolCalls is int maxToolCalls && totalToolCalls > maxToolCalls)
                     {
@@ -371,6 +399,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
         }
 
         var finalText = lastResponse!.Text;
+        cancellationToken.ThrowIfCancellationRequested();
         await _session.AppendAsync(new ChatTurn(AgentChatRole.Assistant, finalText), cancellationToken).ConfigureAwait(false);
 
         await PublishEventAsync(
@@ -707,6 +736,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
                 {
                 await _streamingPipeline.ExecuteAsync(async attemptCt =>
                 {
+                    attemptCt.ThrowIfCancellationRequested();
                     var currentAttempt = System.Threading.Interlocked.Increment(ref attemptIndex) - 1;
                     using var attemptActivity = StartAttemptActivity(currentAttempt, context, activity?.Context ?? default);
 
@@ -1011,6 +1041,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
             var toolFailure = false;
             foreach (var toolCall in turnToolCalls)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 totalToolCalls++;
                 if (_budget.MaxToolCalls is int maxToolCalls && totalToolCalls > maxToolCalls)
                 {
@@ -1121,6 +1152,7 @@ public sealed class StatefulAiAgent : IAiAgent, IStreamingAiAgent
         }
 
         var finalText = turnAccumulator.ToString();
+        cancellationToken.ThrowIfCancellationRequested();
         await _session.AppendAsync(new ChatTurn(AgentChatRole.Assistant, finalText), cancellationToken).ConfigureAwait(false);
 
         var turnCompleted = new TurnCompleted(

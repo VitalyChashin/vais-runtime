@@ -166,7 +166,7 @@ public sealed class EvalRunGrain : Grain, IEvalRunGrain
                     ? suite.Spec.Baseline?.RunId
                     : null;
 
-                var request = new AgentInvocationRequest(@case.Input, InitialHistory: history);
+                var request = new AgentInvocationRequest(@case.Input, SessionId: Guid.NewGuid().ToString("N"), InitialHistory: history);
 
                 if (baselineRunId is not null)
                 {
