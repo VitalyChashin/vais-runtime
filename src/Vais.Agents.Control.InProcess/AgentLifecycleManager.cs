@@ -119,6 +119,31 @@ public sealed class AgentLifecycleManager : IAgentLifecycleManager
     /// <inheritdoc />
     public async ValueTask<AgentInvocationResult> InvokeAsync(AgentHandle handle, AgentInvocationRequest request, CancellationToken cancellationToken = default)
     {
+        var reply = await ExecuteInvocationAsync(handle, request,
+            (agent, token) => agent.InvokeAsync(request, token), cancellationToken).ConfigureAwait(false);
+        return new AgentInvocationResult(reply, request.SessionId, request.Metadata);
+    }
+
+    /// <inheritdoc />
+    public async ValueTask InvokeStreamAsync(AgentHandle handle, AgentInvocationRequest request, AgentContext context,
+        Func<IAsyncEnumerable<AgentEvent>, CancellationToken, Task> consume, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(consume);
+        await ExecuteInvocationAsync(handle, request, async (agent, token) =>
+        {
+            if (agent is not IStreamingAiAgent streaming)
+                throw new NotSupportedException("This agent does not support streaming.");
+            await consume(streaming.StreamInvocationAsync(request, context, token), token).ConfigureAwait(false);
+            return true;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Keep replacement history and the question in one turn even for local, mutable agents.
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<IAiAgent, SemaphoreSlim> _turns = new();
+
+    private async ValueTask<T> ExecuteInvocationAsync<T>(AgentHandle handle, AgentInvocationRequest request,
+        Func<IAiAgent, CancellationToken, Task<T>> execute, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(handle);
         ArgumentNullException.ThrowIfNull(request);
 
@@ -155,16 +180,20 @@ public sealed class AgentLifecycleManager : IAgentLifecycleManager
         string? errorType = null;
         try
         {
-            var agent = request.SessionId is { Length: > 0 } sid
+            var agent = SessionKey(request.SessionId) is { Length: > 0 } sid
                 ? _runtime.GetOrCreateForSession(handle.AgentId, sid)
                 : _runtime.GetOrCreate(handle.AgentId);
-            var reply = await agent.AskAsync(request.Text, cts.Token).ConfigureAwait(false);
-            return new AgentInvocationResult(
-                Text: reply,
-                SessionId: request.SessionId,
-                Metadata: request.Metadata);
+            var gate = _turns.GetValue(agent, static _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(cts.Token).ConfigureAwait(false);
+            try
+            {
+                var result = await execute(agent, cts.Token).ConfigureAwait(false);
+                cts.Token.ThrowIfCancellationRequested();
+                return result;
+            }
+            finally { gate.Release(); }
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             errorType = ex.GetType().Name;
             activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, ex.Message);
@@ -174,8 +203,8 @@ public sealed class AgentLifecycleManager : IAgentLifecycleManager
         {
             sw.Stop();
             state.Unregister(cts);
-            await AuditAsync(PolicyOperation.Invoke, handle.AgentId, handle.Version, principal, allowed: true, denyReason: null, errorType).ConfigureAwait(false);
-            RecordVerb(PolicyOperation.Invoke, outcome: errorType is null ? "allowed" : "errored", duration: sw.Elapsed.TotalMilliseconds);
+            await AuditAsync(PolicyOperation.Invoke, handle.AgentId, resolvedVersion, principal, allowed: true, denyReason: null, errorType).ConfigureAwait(false);
+            RecordVerb(PolicyOperation.Invoke, outcome: cts.IsCancellationRequested ? "cancelled" : errorType is null ? "allowed" : "errored", duration: sw.Elapsed.TotalMilliseconds);
         }
     }
 
@@ -229,7 +258,7 @@ public sealed class AgentLifecycleManager : IAgentLifecycleManager
 
         try
         {
-            if (_state.TryGetValue((handle.AgentId, handle.Version), out var state))
+            if (_state.TryGetValue((handle.AgentId, manifest?.Version ?? handle.Version), out var state))
             {
                 state.CancelAll();
             }
@@ -287,7 +316,7 @@ public sealed class AgentLifecycleManager : IAgentLifecycleManager
     /// <inheritdoc />
     public ValueTask EvictSessionAsync(string agentId, string sessionId, CancellationToken cancellationToken = default)
     {
-        _runtime.RemoveSession(agentId, sessionId);
+        _runtime.RemoveSession(agentId, SessionKey(sessionId)!);
         return ValueTask.CompletedTask;
     }
 
@@ -405,6 +434,19 @@ public sealed class AgentLifecycleManager : IAgentLifecycleManager
             // Audit-write failures must not break the verb — log and move on.
             _logger.LogWarning(ex, "Audit log {AuditType} threw; swallowed.", _audit.GetType().Name);
         }
+    }
+
+    // Tenant identity only comes from the authenticated ambient context. Escape the
+    // reserved prefix for unscoped callers so a supplied session ID cannot impersonate it.
+    private string? SessionKey(string? sessionId)
+    {
+        const string prefix = "~vais:";
+        var context = _contextAccessor.Current;
+        if (string.IsNullOrEmpty(context.TenantId))
+            return sessionId?.StartsWith(prefix, StringComparison.Ordinal) == true ? prefix + "local:" + sessionId : sessionId;
+
+        return prefix + "tenant:" + Uri.EscapeDataString(context.TenantId) + ":" +
+            Uri.EscapeDataString(context.UserId ?? "") + ":" + Uri.EscapeDataString(sessionId ?? "");
     }
 
     private AgentPrincipal? SynthesizePrincipal()

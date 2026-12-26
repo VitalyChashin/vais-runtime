@@ -598,3 +598,18 @@ Vais.Agents.Hosting.Orleans.ContainerExtensionRegistryDirectoryGrain.ContainerEx
 Vais.Agents.Hosting.Orleans.ContainerExtensionRegistryDirectoryGrain.TrackAsync(string! extensionId) -> System.Threading.Tasks.ValueTask
 Vais.Agents.Hosting.Orleans.ContainerExtensionRegistryDirectoryGrain.UntrackAsync(string! extensionId) -> System.Threading.Tasks.ValueTask
 Vais.Agents.Hosting.Orleans.ContainerExtensionRegistryDirectoryGrain.ListIdsAsync() -> System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<string!>!>
+Vais.Agents.Hosting.Orleans.OrleansCheckpointer.TryClaimResumeAsync(Vais.Agents.GraphCheckpoint! expected, string! attemptId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<bool>
+Vais.Agents.Hosting.Orleans.IGraphCheckpointGrain.TryClaimResumeAsync(string! expectedJson, string! attemptId) -> System.Threading.Tasks.Task<bool>!
+Vais.Agents.Hosting.Orleans.GraphCheckpointGrain.TryClaimResumeAsync(string! expectedJson, string! attemptId) -> System.Threading.Tasks.Task<bool>!
+Vais.Agents.Hosting.Orleans.OrleansGraphRunCoordinator.TryStartAttemptAsync(string! runId, string! graphId, string! version, string! attemptId, System.Threading.CancellationToken ct = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<bool>
+Vais.Agents.Hosting.Orleans.OrleansGraphRunCoordinator.CompleteAttemptAsync(string! runId, string! attemptId, Vais.Agents.Control.GraphRunOutcome outcome, System.Threading.CancellationToken ct = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+Vais.Agents.Hosting.Orleans.AgentGraphRunGrain.TryStartAttemptAsync(string! graphId, string! version, string! attemptId) -> System.Threading.Tasks.Task<bool>!
+Vais.Agents.Hosting.Orleans.AgentGraphRunGrain.CompleteAttemptAsync(string! attemptId) -> System.Threading.Tasks.Task!
+Vais.Agents.Hosting.Orleans.IAgentGraphRunGrain.TryStartAttemptAsync(string! graphId, string! version, string! attemptId) -> System.Threading.Tasks.Task<bool>!
+Vais.Agents.Hosting.Orleans.IAgentGraphRunGrain.CompleteAttemptAsync(string! attemptId) -> System.Threading.Tasks.Task!
+Vais.Agents.Hosting.Orleans.AgentGraphRunGrainState.AttemptId.get -> string?
+Vais.Agents.Hosting.Orleans.AgentGraphRunGrainState.AttemptId.set -> void
+Vais.Agents.Hosting.Orleans.IAiAgentGrain.StreamInvocationAsync(Vais.Agents.AgentInvocationRequest! request, Vais.Agents.AgentContext! context, System.Threading.CancellationToken cancellationToken) -> System.Collections.Generic.IAsyncEnumerable<Vais.Agents.AgentEvent!>!
+Vais.Agents.Hosting.Orleans.AiAgentGrain.StreamInvocationAsync(Vais.Agents.AgentInvocationRequest! request, Vais.Agents.AgentContext! context, System.Threading.CancellationToken cancellationToken) -> System.Collections.Generic.IAsyncEnumerable<Vais.Agents.AgentEvent!>!
+Vais.Agents.Hosting.Orleans.IAiAgentGrain.InvokeAsync(Vais.Agents.AgentInvocationRequest! request, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<string!>!
+Vais.Agents.Hosting.Orleans.AiAgentGrain.InvokeAsync(Vais.Agents.AgentInvocationRequest! request, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<string!>!

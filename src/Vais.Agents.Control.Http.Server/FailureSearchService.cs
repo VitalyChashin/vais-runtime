@@ -23,6 +23,9 @@ namespace Vais.Agents.Control.Http;
 /// </summary>
 public sealed class FailureSearchService : IFailureSearchService
 {
+    /// <summary>Clock used when a search omits its lower time bound.</summary>
+    public TimeProvider Clock { get; init; } = TimeProvider.System;
+
     private readonly IRunHealthStore _runHealth;
     private readonly IMcpGatewayEventStore _mcp;
     private readonly IFailureOntologyCatalog? _catalog;
@@ -47,7 +50,7 @@ public sealed class FailureSearchService : IFailureSearchService
     {
         ArgumentNullException.ThrowIfNull(query);
 
-        var since = query.Since ?? DateTimeOffset.UtcNow - TimeSpan.FromHours(24);
+        var since = query.Since ?? Clock.GetUtcNow() - TimeSpan.FromHours(24);
         var limit = Math.Clamp(query.Limit, 1, 200);
         var results = new List<FailureSearchResult>();
 

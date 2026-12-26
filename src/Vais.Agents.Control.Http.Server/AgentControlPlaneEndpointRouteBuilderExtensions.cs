@@ -1723,7 +1723,7 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
     private static async Task InvokeStreamAsync(
         HttpContext http,
         IAgentRegistry registry,
-        IAgentRuntime runtime,
+        IAgentLifecycleManager manager,
         string id,
         string? version,
         CancellationToken ct)
@@ -1747,8 +1747,6 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             return;
         }
 
-        // Resolve agent (no lifecycle-manager middleware for v0.12 — streaming bypasses
-        // policy + audit by design; documented limitation).
         var resolvedVersion = version ?? (await registry.GetAsync(id, version: null, ct).ConfigureAwait(false))?.Version;
         if (resolvedVersion is null)
         {
@@ -1757,23 +1755,37 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             return;
         }
 
-        IAiAgent agent;
+        var principal = (http.User?.Identity?.IsAuthenticated == true
+            ? new AgentContext(
+                UserId: http.User.FindFirst("sub")?.Value,
+                TenantId: http.User.FindFirst("tenant_id")?.Value ?? http.User.FindFirst("tid")?.Value)
+            : AgentContext.Empty)
+            with { CorrelationId = ResolveCorrelationId(http) };
+        using var _ctxScope = http.RequestServices.GetService<IAgentContextSetter>()?.Push(principal);
+
         try
         {
-            agent = runtime.GetOrCreate(id);
+            await manager.InvokeStreamAsync(new AgentHandle(id, resolvedVersion), request, principal,
+                (events, token) => WriteAgentStreamAsync(http, id, request, principal, events, token), ct).ConfigureAwait(false);
         }
-        catch (Exception ex)
-        {
-            await WriteProblemAsync(http, ProblemDetailsMapping.ToResult(ex, http.Request.Path, id, PolicyOperation.Invoke)).ConfigureAwait(false);
-            return;
-        }
-
-        if (agent is not IStreamingAiAgent streamable)
+        catch (NotSupportedException) when (!http.Response.HasStarted)
         {
             await WriteProblemAsync(http, ProblemDetailsMapping.StreamingNotSupported(id, http.Request.Path)).ConfigureAwait(false);
-            return;
         }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (!http.Response.HasStarted)
+        {
+            await WriteProblemAsync(http, ProblemDetailsMapping.ToResult(ex, http.Request.Path, id, PolicyOperation.Invoke)).ConfigureAwait(false);
+        }
+        catch (Exception) when (http.Response.HasStarted)
+        {
+            // The producer already emitted a terminal SSE failure and the lifecycle manager audited it.
+        }
+    }
 
+    private static async Task WriteAgentStreamAsync(HttpContext http, string id, AgentInvocationRequest request,
+        AgentContext principal, IAsyncEnumerable<AgentEvent> events, CancellationToken ct)
+    {
         // SSE handshake — set content-type FIRST so the v0.11 idempotency middleware's
         // post-next(ctx) content-type check sees text/event-stream and opts out of caching.
         http.Response.StatusCode = StatusCodes.Status200OK;
@@ -1805,16 +1817,6 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
                 period: heartbeat);
         }
 
-        // Agent producer task — drives StreamEventsCore, serialises each event to SSE,
-        // writes to the channel. Terminates on completion or on cancellation.
-        var principal = (http.User?.Identity?.IsAuthenticated == true
-            ? new AgentContext(
-                UserId: http.User.FindFirst("sub")?.Value,
-                TenantId: http.User.FindFirst("tenant_id")?.Value ?? http.User.FindFirst("tid")?.Value)
-            : AgentContext.Empty)
-            with { CorrelationId = ResolveCorrelationId(http) };
-        using var _ctxScope = http.RequestServices.GetService<IAgentContextSetter>()?.Push(principal);
-
         var agentRunStore = http.RequestServices.GetService<IAgentRunStore>();
         var agentRunId = Guid.NewGuid().ToString("N");
         var runStarted = false;
@@ -1835,7 +1837,7 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             var terminalSeen = false;
             try
             {
-                await foreach (var evt in streamable.StreamAsync(request.Text, principal, writerCt).ConfigureAwait(false))
+                await foreach (var evt in events.WithCancellation(writerCt).ConfigureAwait(false))
                 {
                     if (evt is TurnCompleted or TurnFailed)
                         terminalSeen = true;
@@ -1844,7 +1846,7 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
                     await channel.Writer.WriteAsync(frame, writerCt).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException) { /* cooperative shutdown */ }
+            catch (OperationCanceledException ex) { producerError = ex; }
             catch (Exception ex)
             {
                 producerError = ex;
@@ -1884,12 +1886,14 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             try { await producerTask.ConfigureAwait(false); } catch { /* already surfaced via frame or cancelled */ }
             if (runStarted)
             {
+                if (ct.IsCancellationRequested) producerError ??= new OperationCanceledException(ct);
                 if (producerError is not null)
                     try { await agentRunStore!.FailRunAsync(agentRunId, producerError.Message, CancellationToken.None).ConfigureAwait(false); } catch { }
                 else
                     try { await agentRunStore!.CompleteRunAsync(agentRunId, null, 0, 0, CancellationToken.None).ConfigureAwait(false); } catch { }
             }
         }
+        if (producerError is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(producerError);
     }
 
     private static async Task WriteProblemAsync(HttpContext http, IResult result)
@@ -2270,10 +2274,9 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             return Results.BadRequest(new { error = "resume request body is required" });
         }
 
-        // Enforce that the path runId matches the body — path is canonical; body is optional convenience.
-        var effectiveRequest = string.IsNullOrEmpty(request.RunId)
-            ? request with { RunId = runId }
-            : request;
+        if (!string.IsNullOrEmpty(request.RunId) && request.RunId != runId)
+            return Results.BadRequest(new { error = "runId must match the route" });
+        var effectiveRequest = request with { RunId = runId };
 
         try
         {
@@ -2318,7 +2321,13 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
             return;
         }
 
-        var effectiveRequest = string.IsNullOrEmpty(request.RunId) ? request with { RunId = runId } : request;
+        if (!string.IsNullOrEmpty(request.RunId) && request.RunId != runId)
+        {
+            http.Response.StatusCode = StatusCodes.Status400BadRequest;
+            await http.Response.WriteAsJsonAsync(new { error = "runId must match the route" }, ct).ConfigureAwait(false);
+            return;
+        }
+        var effectiveRequest = request with { RunId = runId };
 
         var resolvedVersion = version ?? (await registry.GetAsync(id, version: null, ct).ConfigureAwait(false))?.Version;
         if (resolvedVersion is null)
@@ -2329,7 +2338,14 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
         }
 
         var handle = new AgentGraphHandle(id, resolvedVersion);
-        await StreamGraphEventsAsync(http, manager.ResumeStreamAsync(handle, effectiveRequest, ct), ct).ConfigureAwait(false);
+        try
+        {
+            await StreamGraphEventsAsync(http, manager.ResumeStreamAsync(handle, effectiveRequest, ct), ct, resume: true).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!http.Response.HasStarted && ex is not OperationCanceledException)
+        {
+            await WriteProblemAsync(http, ProblemDetailsMapping.ToResult(ex, http.Request.Path, id, PolicyOperation.GraphResume)).ConfigureAwait(false);
+        }
     }
 
     private static async Task<IResult> GraphCancelRunAsync(
@@ -2360,8 +2376,12 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
     private static async Task StreamGraphEventsAsync(
         HttpContext http,
         IAsyncEnumerable<AgentGraphEvent> events,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool resume = false)
     {
+        // Resume is lazy. Acquire the claim before committing a successful SSE response.
+        await using var iterator = events.GetAsyncEnumerator(ct);
+        var hasFirst = resume && await iterator.MoveNextAsync().ConfigureAwait(false);
         var heartbeat = http.RequestServices.GetService<IOptions<StreamingInvokeOptions>>()?.Value.HeartbeatInterval
                         ?? TimeSpan.FromSeconds(15);
         var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
@@ -2386,9 +2406,10 @@ public static class AgentControlPlaneEndpointRouteBuilderExtensions
         {
             try
             {
-                await foreach (var evt in events.ConfigureAwait(false))
+                while (hasFirst || await iterator.MoveNextAsync().ConfigureAwait(false))
                 {
-                    var (eventName, dataJson) = AgentGraphEventSerializer.Serialize(evt);
+                    hasFirst = false;
+                    var (eventName, dataJson) = AgentGraphEventSerializer.Serialize(iterator.Current);
                     await channel.Writer.WriteAsync($"event: {eventName}\ndata: {dataJson}\n\n", writerCt).ConfigureAwait(false);
                 }
             }

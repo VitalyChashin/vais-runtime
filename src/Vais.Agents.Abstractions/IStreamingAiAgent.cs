@@ -79,4 +79,10 @@ public interface IStreamingAiAgent
         string userMessage,
         AgentContext context,
         CancellationToken cancellationToken);
+
+    /// <summary>Stream a complete request, including any replacement conversation history.</summary>
+    IAsyncEnumerable<AgentEvent> StreamInvocationAsync(AgentInvocationRequest request, AgentContext context, CancellationToken cancellationToken)
+        => request.InitialHistory is null
+            ? StreamAsync(request.Text, context, cancellationToken)
+            : throw new NotSupportedException("This agent cannot replace its conversation history.");
 }

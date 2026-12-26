@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
 
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Vais.Agents;
 
@@ -27,7 +28,26 @@ public sealed record AgentInvocationRequest(
     string Text,
     string? SessionId = null,
     IReadOnlyDictionary<string, string>? Metadata = null,
+    [property: JsonConverter(typeof(HistoryConverter))]
     IReadOnlyList<(string Role, string Content)>? InitialHistory = null);
+
+// ValueTuple uses fields, which System.Text.Json would otherwise serialize as {}.
+internal sealed class HistoryConverter : JsonConverter<IReadOnlyList<(string Role, string Content)>>
+{
+    private sealed record Message(string Role, string Content);
+
+    public override IReadOnlyList<(string Role, string Content)> Read(
+        ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        var turns = JsonSerializer.Deserialize<Message[]>(ref reader, options) ?? throw new JsonException();
+        if (turns.Any(turn => turn is null || turn.Role is null || turn.Content is null))
+            throw new JsonException("History turns require role and content.");
+        return turns.Select(turn => (turn.Role, turn.Content)).ToArray();
+    }
+
+    public override void Write(Utf8JsonWriter writer, IReadOnlyList<(string Role, string Content)> value, JsonSerializerOptions options)
+        => JsonSerializer.Serialize(writer, value.Select(turn => new Message(turn.Role, turn.Content)), options);
+}
 
 /// <summary>Result of an <see cref="IAgentLifecycleManager.InvokeAsync"/> call. Mirror shape of request.</summary>
 /// <param name="Text">Assistant-produced text.</param>
@@ -89,6 +109,14 @@ public interface IAgentLifecycleManager
 
     /// <summary>Invoke the agent identified by <paramref name="handle"/> with a single request.</summary>
     ValueTask<AgentInvocationResult> InvokeAsync(AgentHandle handle, AgentInvocationRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Authorize and bind the session before invoking the consumer. Registration and audit span
+    /// the entire callback, including client disconnects and disposal of the stream.
+    /// </summary>
+    ValueTask InvokeStreamAsync(AgentHandle handle, AgentInvocationRequest request, AgentContext context,
+        Func<IAsyncEnumerable<AgentEvent>, CancellationToken, Task> consume, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("This lifecycle manager does not support streaming.");
 
     /// <summary>Send a signal to a running agent — the universal "resume a waiting run with data" primitive.</summary>
     ValueTask SignalAsync(AgentHandle handle, AgentSignal signal, CancellationToken cancellationToken = default);

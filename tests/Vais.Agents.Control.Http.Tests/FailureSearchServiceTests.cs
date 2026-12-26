@@ -16,6 +16,27 @@ public sealed class FailureSearchServiceTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 5, 31, 12, 0, 0, TimeSpan.Zero);
 
+    private sealed class FixedClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => T0.AddHours(24);
+    }
+
+    [Fact]
+    public async Task Search_DefaultWindow_IncludesExactlyTwentyFourHoursAgo()
+    {
+        var bus = new StubRunHealthStore
+        {
+            Rows = Enumerable.Range(-1, 3).Select(i =>
+                new RunHealthSignalRecord($"run-{i}", null, "agent", RunHealthSignalKind.ToolError,
+                    FailureLevel.Warning, "Err", false, T0.AddTicks(i), "ToolError", null)).ToList(),
+        };
+        var service = new FailureSearchService(bus, new StubMcpStore()) { Clock = new FixedClock() };
+
+        var results = await service.SearchAsync(new FailureSearchQuery());
+
+        results.Select(r => r.RunId).Should().Equal("run-1", "run-0");
+    }
+
     // ── Parent-walk symmetry (advisor-caught correctness bug) ─────────────────
 
     [Fact]
@@ -44,7 +65,7 @@ public sealed class FailureSearchServiceTests
         var catalog = new TestCatalogWithChild("ToolError/RateLimited", "ToolError");
 
         var svc = new FailureSearchService(bus, mcp, catalog, null);
-        var results = await svc.SearchAsync(new FailureSearchQuery(ConceptName: "ToolError"));
+        var results = await svc.SearchAsync(new FailureSearchQuery(ConceptName: "ToolError", Since: T0));
 
         results.Should().HaveCount(1,
             "querying the parent concept must match descendants via IsMatchOrDescendant — the bug the advisor caught was bus exact-match");
@@ -78,7 +99,7 @@ public sealed class FailureSearchServiceTests
         var catalog = AutoDerivedFailureOntologyCatalog.Instance; // McpToolError is base
 
         var svc = new FailureSearchService(bus, mcp, catalog, null);
-        var results = await svc.SearchAsync(new FailureSearchQuery(ConceptName: "McpToolError"));
+        var results = await svc.SearchAsync(new FailureSearchQuery(ConceptName: "McpToolError", Since: T0));
 
         results.Should().HaveCount(1);
         results[0].RunId.Should().Be("run-2");
@@ -111,7 +132,7 @@ public sealed class FailureSearchServiceTests
         };
         var svc = new FailureSearchService(bus, mcp, AutoDerivedFailureOntologyCatalog.Instance, null);
 
-        var results = await svc.SearchAsync(new FailureSearchQuery());
+        var results = await svc.SearchAsync(new FailureSearchQuery(Since: T0));
 
         results.Should().HaveCount(2);
         results[0].RunId.Should().Be("run-B", "MCP event @ T+5 must come before bus row @ T0");
@@ -142,7 +163,7 @@ public sealed class FailureSearchServiceTests
         };
 
         var svc = new FailureSearchService(bus, mcp, AutoDerivedFailureOntologyCatalog.Instance, registry);
-        var results = await svc.SearchAsync(new FailureSearchQuery(ConceptName: "McpToolError"));
+        var results = await svc.SearchAsync(new FailureSearchQuery(ConceptName: "McpToolError", Since: T0));
 
         results.Should().HaveCount(1, "the refined concept 'McpToolError/AuthExpired' descends from 'McpToolError'");
         results[0].ConceptName.Should().Be("McpToolError/AuthExpired");
@@ -165,7 +186,7 @@ public sealed class FailureSearchServiceTests
         };
 
         var svc = new FailureSearchService(bus, mcp, AutoDerivedFailureOntologyCatalog.Instance, null);
-        var results = await svc.SearchAsync(new FailureSearchQuery(AgentName: "some-agent"));
+        var results = await svc.SearchAsync(new FailureSearchQuery(AgentName: "some-agent", Since: T0));
         results.Should().BeEmpty();
     }
 
@@ -181,7 +202,7 @@ public sealed class FailureSearchServiceTests
         var mcp = new StubMcpStore { Events = [] };
         var svc = new FailureSearchService(bus, mcp, AutoDerivedFailureOntologyCatalog.Instance, null);
 
-        var results = await svc.SearchAsync(new FailureSearchQuery(Limit: 2));
+        var results = await svc.SearchAsync(new FailureSearchQuery(Limit: 2, Since: T0));
         results.Should().HaveCount(2);
     }
 

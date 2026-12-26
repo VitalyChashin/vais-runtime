@@ -86,6 +86,29 @@ await memory.WriteAsync(
     new MemoryItem("fr-FR"));
 ```
 
+## Invoking through the control plane
+
+Use the same `sessionId` on `/invoke` and `/invoke/stream` to continue a conversation. Both routes authorize the caller and register the turn for cancellation. Omit `initialHistory` to keep the existing conversation. Send an array to replace it, including an empty array to start over. For example, this request gives the model two prior messages and one new question.
+
+```json
+{
+  "sessionId": "conv-42",
+  "initialHistory": [
+    { "role": "user", "content": "Which region?" },
+    { "role": "assistant", "content": "Europe" }
+  ],
+  "text": "Which country?"
+}
+```
+
+### Upgrading a tenant-aware host
+
+The lifecycle manager takes the tenant and user from the ambient agent context. With a tenant present, the internal session key is `~vais:tenant:{tenant}:{user}:{sessionId}`. Each component uses `Uri.EscapeDataString`. Missing user and session IDs use an empty component. The public session ID stays unchanged. Without a tenant, existing keys are preserved except that IDs starting with `~vais:` gain a `~vais:local:` prefix.
+
+Before switching traffic, drain old writers and back up session storage. For each conversation with verified ownership, copy the stored session to the new key under the same agent, verify its history and retire its unscoped key. Quarantine records with ambiguous ownership. The runtime never guesses the owner of an existing conversation. Configure the authenticated context on all ingress paths before sharing a host.
+
+A client disconnect cancels that request. `CancelAsync(handle)` targets all active calls for the resolved agent version on the receiving manager. Route this command to the host that accepted the invocation. Cancellation is cooperative and cannot undo a completed tool action.
+
 ## Session vs working history
 
 Inside `AskAsync` / `StreamAsync` the agent maintains a **working history** for the run — it starts as a snapshot of `Session.History` (which includes the just-appended user turn) and grows with assistant-with-tool-calls + tool-result turns between the outer loop's iterations. The session itself is mutated only twice per run:

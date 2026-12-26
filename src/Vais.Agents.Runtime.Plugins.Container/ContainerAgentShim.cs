@@ -659,9 +659,12 @@ internal sealed class ContainerAgentShim
         string? eventName = null;
         var dataLines = new System.Text.StringBuilder();
 
-        while (!ct.IsCancellationRequested)
+        while (true)
         {
+            ct.ThrowIfCancellationRequested();
             var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+            // A reader may return a buffered heartbeat while the hard deadline expires.
+            ct.ThrowIfCancellationRequested();
             if (line is null) break;
 
             // Any line — delta, done, or a ':' heartbeat comment — is liveness; push the idle deadline.

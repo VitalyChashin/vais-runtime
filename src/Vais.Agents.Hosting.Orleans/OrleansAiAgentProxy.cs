@@ -70,29 +70,38 @@ internal sealed class OrleansAiAgentProxy : IAiAgent, IStreamingAiAgent
         }
     }
 
-    public async Task<string> AskAsync(string userMessage, CancellationToken cancellationToken = default)
+    public Task<string> AskAsync(string userMessage, CancellationToken cancellationToken = default)
+        => InvokeAsync(new AgentInvocationRequest(userMessage), cancellationToken);
+
+    public async Task<string> InvokeAsync(AgentInvocationRequest request, CancellationToken cancellationToken)
     {
-        var reply = await _grain.AskAsync(userMessage).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var reply = await _grain.InvokeAsync(request, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         _historyCache = await _grain.GetHistoryAsync().ConfigureAwait(false);
         _systemPromptCache = await _grain.GetSystemPromptAsync().ConfigureAwait(false);
         _cacheInitialised = true;
         return reply;
     }
 
-    public async IAsyncEnumerable<AgentEvent> StreamAsync(
-        string userMessage,
+    public IAsyncEnumerable<AgentEvent> StreamAsync(string userMessage, AgentContext context, CancellationToken cancellationToken)
+        => StreamInvocationAsync(new AgentInvocationRequest(userMessage), context, cancellationToken);
+
+    public async IAsyncEnumerable<AgentEvent> StreamInvocationAsync(
+        AgentInvocationRequest request,
         AgentContext context,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         try
         {
-            await foreach (var evt in _grain.StreamAgentAsync(userMessage, context, cancellationToken))
+            await foreach (var evt in _grain.StreamInvocationAsync(request, context, cancellationToken))
                 yield return evt;
         }
         finally
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _historyCache = await _grain.GetHistoryAsync().ConfigureAwait(false);
                 _systemPromptCache = await _grain.GetSystemPromptAsync().ConfigureAwait(false);
                 _cacheInitialised = true;

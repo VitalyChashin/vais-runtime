@@ -18,6 +18,7 @@ public sealed class InProcessGraphRunCoordinator : IGraphRunCoordinator
         public required string GraphId { get; init; }
         public required string Version { get; init; }
         public required DateTimeOffset StartedAt { get; init; }
+        public string? AttemptId { get; init; }
         public volatile bool CancelRequested;
     }
 
@@ -33,6 +34,21 @@ public sealed class InProcessGraphRunCoordinator : IGraphRunCoordinator
             StartedAt = DateTimeOffset.UtcNow,
         });
         return ValueTask.FromResult(added);
+    }
+
+    /// <inheritdoc />
+    public ValueTask<bool> TryStartAttemptAsync(string runId, string graphId, string version, string attemptId, CancellationToken ct = default)
+        => ValueTask.FromResult(_runs.TryAdd(runId, new Record
+        {
+            GraphId = graphId, Version = version, StartedAt = DateTimeOffset.UtcNow, AttemptId = attemptId,
+        }));
+
+    /// <inheritdoc />
+    public ValueTask CompleteAttemptAsync(string runId, string attemptId, GraphRunOutcome outcome, CancellationToken ct = default)
+    {
+        if (_runs.TryGetValue(runId, out var current) && current.AttemptId == attemptId)
+            _runs.TryRemove(new KeyValuePair<string, Record>(runId, current));
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc />

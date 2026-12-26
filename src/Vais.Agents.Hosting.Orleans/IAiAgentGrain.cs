@@ -21,6 +21,12 @@ public interface IAiAgentGrain : IGrainWithStringKey
     /// <summary>Send a user message; returns the assistant reply.</summary>
     Task<string> AskAsync(string userMessage);
 
+    /// <summary>Execute a typed invocation with cooperative cancellation on the silo.</summary>
+    Task<string> InvokeAsync(AgentInvocationRequest request, CancellationToken cancellationToken);
+
+    /// <summary>Stream a typed invocation and persist its result in the same grain turn.</summary>
+    IAsyncEnumerable<AgentEvent> StreamInvocationAsync(AgentInvocationRequest request, AgentContext context, CancellationToken cancellationToken);
+
     /// <summary>
     /// Execute a streaming turn. Yields the full <see cref="AgentEvent"/> sequence in
     /// ordering-contract order (see <see cref="IStreamingAiAgent"/> remarks).

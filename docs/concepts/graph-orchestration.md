@@ -145,19 +145,16 @@ Applied **after** the predicate matches, **before** the target node runs. Trigge
 
 ## Checkpointing + resume
 
-Every super-step boundary writes a `GraphCheckpoint { RunId, GraphId, SuperStep, NextNodeId?, State }` via `IGraphCheckpointer`. On an `Interrupt` node, the checkpoint persists the last-seen state + the node that would run next; the caller comes back days later with:
+On an interrupt, keep the run ID and the unique interrupt ID returned by the server. The lifecycle manager checks both against the saved graph version and claims the pause before executing a node. A competing resume receives HTTP 409, including on the streaming route before the first SSE frame.
 
 ```csharp
-IResumableAgentGraph<MyState> resumable = orchestrator;
-var checkpoint = await checkpointer.LoadAsync(runId, ct);
-var final = await resumable.ResumeAsync(
-    checkpoint: checkpoint!,
-    resumePayload: userApprovalPayload,     // merged under state["resume.payload"]
-    context: context,
-    cancellationToken: ct);
+var request = new GraphResumeRequest(runId, interruptId, ResumePayload: approval);
+var result = await manager.ResumeAsync(handle, request, ct);
 ```
 
-The interrupt node itself does not re-fire on resume — the orchestrator walks its outgoing edges against the rehydrated-plus-merged state.
+Custom checkpointers must implement `TryClaimResumeAsync` atomically. Persist the owner and clear the pending interrupt in the same write. Reject saves from any other attempt and release the owner when committing a new pause or a terminal checkpoint. Existing unclaimed checkpoints remain readable. A custom orchestrator should use `checkpoint.BindWriter(checkpointer)` for all writes during resume. Direct library callers of `IResumableAgentGraph` must acquire a claim themselves before dispatching concurrent requests.
+
+If a worker stops after an external action, the claim stays consumed. Inspect the stored attempt and reconcile the external result before manual recovery. A tool that writes data should deduplicate by a stable business operation ID, such as the run, interrupt, logical step and loop iteration. Keep that key across retries. The resume attempt ID identifies a writer and changes for each claim.
 
 Three checkpointers ship:
 

@@ -21,6 +21,9 @@ public sealed class AgentGraphRunGrainState
 
     /// <summary>Whether cancellation has been requested for the current run.</summary>
     [Id(4)] public bool CancelRequested { get; set; }
+
+    /// <summary>Owner of the active resume, if any.</summary>
+    [Id(5)] public string? AttemptId { get; set; }
 }
 
 /// <summary>Cluster-wide snapshot returned by <see cref="IAgentGraphRunGrain.GetAsync"/>.</summary>
@@ -42,6 +45,12 @@ public interface IAgentGraphRunGrain : IGrainWithStringKey
 {
     /// <summary>Register a fresh run. False if one is already active under this id (conflict).</summary>
     Task<bool> TryStartAsync(string graphId, string version);
+
+    /// <summary>Conditionally register a resume with its owner.</summary>
+    Task<bool> TryStartAttemptAsync(string graphId, string version, string attemptId);
+
+    /// <summary>Release only the specified attempt.</summary>
+    Task CompleteAttemptAsync(string attemptId);
 
     /// <summary>Re-register a resuming run (unconditional; clears any prior cancel flag).</summary>
     Task MarkActiveAsync(string graphId, string version);
@@ -73,7 +82,17 @@ public sealed class AgentGraphRunGrain : Grain, IAgentGraphRunGrain
     }
 
     /// <inheritdoc />
-    public async Task<bool> TryStartAsync(string graphId, string version)
+    public Task<bool> TryStartAsync(string graphId, string version) => RegisterAsync(graphId, version, null);
+
+    /// <inheritdoc />
+    public Task<bool> TryStartAttemptAsync(string graphId, string version, string attemptId)
+        => RegisterAsync(graphId, version, attemptId);
+
+    /// <inheritdoc />
+    public Task CompleteAttemptAsync(string attemptId)
+        => _state.State.AttemptId == attemptId ? CompleteAsync() : Task.CompletedTask;
+
+    private async Task<bool> RegisterAsync(string graphId, string version, string? attemptId)
     {
         if (_state.State.Active)
         {
@@ -82,6 +101,7 @@ public sealed class AgentGraphRunGrain : Grain, IAgentGraphRunGrain
         _state.State = new AgentGraphRunGrainState
         {
             Active = true,
+            AttemptId = attemptId,
             GraphId = graphId,
             Version = version,
             StartedAt = DateTimeOffset.UtcNow,

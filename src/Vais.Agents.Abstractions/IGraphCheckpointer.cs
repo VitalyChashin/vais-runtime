@@ -17,7 +17,7 @@ namespace Vais.Agents;
 /// Consumers with concurrent runs use distinct <c>RunId</c>s.
 /// </para>
 /// <para>
-/// <b>Minimal 3-verb surface.</b> v0.9 doesn't ship LangGraph's <c>put_writes</c>
+/// <b>Latest checkpoint only.</b> v0.9 doesn't ship LangGraph's <c>put_writes</c>
 /// (partial super-step writes) because our orchestrator doesn't parallelise nodes
 /// within a super-step. A future pillar adds it if fan-out lands.
 /// </para>
@@ -29,6 +29,13 @@ public interface IGraphCheckpointer
 
     /// <summary>Load the latest checkpoint for <paramref name="runId"/>, or <c>null</c> if none exists.</summary>
     ValueTask<GraphCheckpoint?> LoadAsync(string runId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Atomically consume the expected pause and persist the owner before returning true.
+    /// Implementations without conditional writes must fail closed.
+    /// </summary>
+    ValueTask<bool> TryClaimResumeAsync(GraphCheckpoint expected, string attemptId, CancellationToken cancellationToken = default)
+        => throw new NotSupportedException("Resuming requires atomic checkpoint claims.");
 
     /// <summary>Delete all checkpoints for <paramref name="runId"/>. Idempotent.</summary>
     ValueTask DeleteAsync(string runId, CancellationToken cancellationToken = default);
@@ -59,7 +66,39 @@ public sealed record GraphCheckpoint(
     int SuperStepIndex,
     string? PendingInterruptId,
     bool IsComplete,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt)
+{
+    /// <summary>Owner of a resumed step. Absent on legacy, paused and completed checkpoints.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ResumeAttemptId { get; init; }
+
+    /// <summary>Match the unique interrupt revision before consuming a pause.</summary>
+    public bool CanResumeFrom(GraphCheckpoint expected) =>
+        !IsComplete && ResumeAttemptId is null && !string.IsNullOrEmpty(PendingInterruptId) &&
+        RunId == expected.RunId && GraphId == expected.GraphId && GraphVersion == expected.GraphVersion &&
+        PendingInterruptId == expected.PendingInterruptId && SuperStepIndex == expected.SuperStepIndex &&
+        CreatedAt == expected.CreatedAt;
+
+    /// <summary>Release ownership only as part of committing a new pause or the terminal checkpoint.</summary>
+    public GraphCheckpoint ForStorage() =>
+        IsComplete || PendingInterruptId is not null ? this with { ResumeAttemptId = null } : this;
+
+    /// <summary>Stamp the owner's token on each write, including the final save of this attempt.</summary>
+    public IGraphCheckpointer BindWriter(IGraphCheckpointer store) =>
+        ResumeAttemptId is { } owner ? new AttemptWriter(store, owner) : store;
+
+    private sealed class AttemptWriter(IGraphCheckpointer store, string owner) : IGraphCheckpointer
+    {
+        public ValueTask SaveAsync(GraphCheckpoint checkpoint, CancellationToken cancellationToken = default) =>
+            store.SaveAsync(checkpoint with { ResumeAttemptId = owner }, cancellationToken);
+
+        public ValueTask<GraphCheckpoint?> LoadAsync(string runId, CancellationToken cancellationToken = default) =>
+            store.LoadAsync(runId, cancellationToken);
+
+        public ValueTask DeleteAsync(string runId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException("A resume attempt cannot delete its checkpoint.");
+    }
+}
 
 /// <summary>
 /// Thrown when a graph exceeds its <see cref="AgentGraphManifest.MaxSteps"/> ceiling

@@ -42,6 +42,28 @@ public sealed class PostgresGraphCheckpointerTests
             CreatedAt: DateTimeOffset.UtcNow);
 
     [Fact]
+    public async Task Concurrent_claims_fence_late_writes_across_connections()
+    {
+        var store = NewCheckpointer();
+        var other = NewCheckpointer();
+        var pause = Sample(NewRunId(), interruptId: "first");
+        await store.SaveAsync(pause);
+        var claims = await Task.WhenAll(store.TryClaimResumeAsync(pause, "a").AsTask(),
+            other.TryClaimResumeAsync(pause, "b").AsTask());
+        Assert.Single(claims, success => success);
+        var claimed = (await NewCheckpointer().LoadAsync(pause.RunId))!;
+        Assert.Null(claimed.PendingInterruptId);
+        Assert.Equal(claims[0] ? "a" : "b", claimed.ResumeAttemptId);
+        Assert.False(await other.TryClaimResumeAsync(pause, "retry"));
+        var writer = claimed.BindWriter(store);
+        var next = Sample(pause.RunId, superStep: 4, interruptId: "second");
+        await writer.SaveAsync(next);
+        Assert.False(await other.TryClaimResumeAsync(pause, "late"));
+        Assert.True(await other.TryClaimResumeAsync(next, "winner"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => writer.SaveAsync(next).AsTask());
+    }
+
+    [Fact]
     public async Task Save_Then_Load_RoundTrips_Including_State_And_Interrupt()
     {
         var checkpointer = NewCheckpointer();

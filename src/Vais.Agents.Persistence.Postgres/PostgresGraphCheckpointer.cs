@@ -63,7 +63,13 @@ public sealed class PostgresGraphCheckpointer : IGraphCheckpointer
 
         await using var conn = await _ds.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = checkpoint.ResumeAttemptId is not null ? """
+            UPDATE vais_graph_checkpoints
+            SET checkpoint_json = @json::jsonb, is_complete = @complete, super_step = @step,
+                pending_interrupt_id = @interrupt, saved_at = now()
+            WHERE run_id = @run AND graph_id = @graph AND graph_version = @ver
+                AND checkpoint_json->>'ResumeAttemptId' = @owner
+            """ : """
             INSERT INTO vais_graph_checkpoints
                 (run_id, graph_id, graph_version, checkpoint_json, is_complete, super_step, pending_interrupt_id, saved_at)
             VALUES
@@ -76,15 +82,45 @@ public sealed class PostgresGraphCheckpointer : IGraphCheckpointer
                 super_step           = EXCLUDED.super_step,
                 pending_interrupt_id = EXCLUDED.pending_interrupt_id,
                 saved_at             = now()
+            WHERE vais_graph_checkpoints.checkpoint_json->>'ResumeAttemptId' IS NULL
             """;
         cmd.Parameters.AddWithValue("run", checkpoint.RunId);
         cmd.Parameters.AddWithValue("graph", checkpoint.GraphId);
         cmd.Parameters.AddWithValue("ver", checkpoint.GraphVersion);
-        cmd.Parameters.AddWithValue("json", JsonSerializer.Serialize(checkpoint));
+        cmd.Parameters.AddWithValue("json", JsonSerializer.Serialize(checkpoint.ForStorage()));
+        if (checkpoint.ResumeAttemptId is { } owner) cmd.Parameters.AddWithValue("owner", owner);
         cmd.Parameters.AddWithValue("complete", checkpoint.IsComplete);
         cmd.Parameters.AddWithValue("step", checkpoint.SuperStepIndex);
         cmd.Parameters.AddWithValue("interrupt", (object?)checkpoint.PendingInterruptId ?? DBNull.Value);
-        await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) != 1)
+            throw new InvalidOperationException("Stale checkpoint writer.");
+    }
+
+    /// <inheritdoc />
+    public async ValueTask<bool> TryClaimResumeAsync(GraphCheckpoint expected, string attemptId, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(attemptId);
+        if (!expected.CanResumeFrom(expected)) return false;
+        await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+        await using var conn = await _ds.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            UPDATE vais_graph_checkpoints
+            SET checkpoint_json = checkpoint_json || jsonb_build_object(
+                    'PendingInterruptId', NULL, 'ResumeAttemptId', @owner::text),
+                pending_interrupt_id = NULL, saved_at = now()
+            WHERE run_id = @run AND graph_id = @graph AND graph_version = @ver
+                AND NOT is_complete AND super_step = @step AND pending_interrupt_id = @interrupt
+                AND checkpoint_json = @expected::jsonb
+            """;
+        cmd.Parameters.AddWithValue("run", expected.RunId);
+        cmd.Parameters.AddWithValue("graph", expected.GraphId);
+        cmd.Parameters.AddWithValue("ver", expected.GraphVersion);
+        cmd.Parameters.AddWithValue("step", expected.SuperStepIndex);
+        cmd.Parameters.AddWithValue("interrupt", expected.PendingInterruptId!);
+        cmd.Parameters.AddWithValue("expected", JsonSerializer.Serialize(expected));
+        cmd.Parameters.AddWithValue("owner", attemptId);
+        return await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 1;
     }
 
     /// <inheritdoc />
